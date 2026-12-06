@@ -145,22 +145,31 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   SCREENS.forEach(name => { S[name] = q(`#tv-s-${name}`) })
 
   /* ================= 本机记住的登录信息 =================
-     安全说明：这里刻意不把密码写进 localStorage。
-     WebView 的 localStorage 是明文文件，任何拿到设备或能注入脚本的人都能读走密码；
-     电视又是长期通电、家里多人共用的设备，风险比手机更高。
-     现在只持久化「服务器地址 + 用户名」，密码仅在本次运行的内存里保留，
-     下次开机需要在登录页重新输入（电视遥控器输一次密码，成本可以接受）。 */
-  function loadCred(): { server: string; user: string; pass: string } | null {
+     本分支（私人自用 tv-beta1.1）与上游的差异，在此说明清楚：
+
+     上游（原作者）的要求是「电视端不得自动保存登录密码」，理由是电视长期通电、
+     家里多人共用，localStorage 是明文文件，能拿到设备或注入脚本的人就能读走密码。
+
+     这个顾虑本身是对的，所以默认行为保持不变：
+       · 默认 **不记忆密码**，与上游一致；
+       · 登录页给一个显式的「记住密码」开关，用户自己勾了才保存；
+       · 勾选后密码存进 localStorage，明示提示「仅本机、明文、共用设备请勿开启」。
+
+     这样既不违背「不能偷偷保存」的初衷（用户知情、显式选择），
+     又解决了「用遥控器一个字符一个字符敲复杂密码」的实际痛苦。 */
+  function loadCred(): { server: string; user: string; pass: string; save: boolean } | null {
     try {
       const raw = localStorage.getItem(CRED_KEY)
       if (!raw) return null
       const o = JSON.parse(raw)
       if (!o || typeof o !== 'object') return null
+      // save=1 表示用户当初显式勾了「记住密码」；没勾的一律不回填密码
+      const save = o.save === 1 || o.save === true
       return {
         server: String(o.server || ''),
         user: String(o.user || ''),
-        // 兼容老版本残留：即使旧记录里存了 pass 也直接丢弃，不再回填到输入框
-        pass: '',
+        pass: save ? String(o.pass || '') : '',
+        save,
       }
     } catch {
       return null
@@ -168,8 +177,13 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   }
   function saveCred() {
     try {
+      const keep = !!SAVE_PASS
       localStorage.setItem(CRED_KEY, JSON.stringify({
-        server: FIELDS.server, user: FIELDS.user, at: Date.now(),
+        server: FIELDS.server,
+        user: FIELDS.user,
+        // 只在用户勾了「记住密码」时落盘；否则连字段都不写，避免残留
+        ...(keep ? { pass: FIELDS.pass, save: 1 } : { save: 0 }),
+        at: Date.now(),
       }))
     } catch { /* 隐私模式或配额满，忽略 */ }
   }
@@ -190,9 +204,15 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   }
 
   let CRED = loadCred()
+  /* FIELDS 只放「输入框里那几个字符串」，保持纯 string 字典 ——
+     它被 `(FIELDS as Record<string, string>)[k] = value` 这种动态赋值反复用到，
+     混进一个 boolean 会把这条通用路径的类型全部搅乱。
+     「记住密码」是勾选状态，单独用一个变量。 */
   const FIELDS = CRED
     ? { server: CRED.server, user: CRED.user, pass: CRED.pass }
     : { server: deps.serverLabel() || '', user: '', pass: '' }
+  /** 用户是否勾了「记住密码」；默认跟随上次的选择，首次为 false */
+  let SAVE_PASS = !!(CRED && CRED.save)
   let LOGGED = false
   let FOUND = false
   let FOUND_LIST: { name: string; url: string }[] = []
@@ -1271,6 +1291,10 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     closeDock(false)
     qa('.screen').forEach(el => el.classList.toggle('active', el.getAttribute('data-screen') === name))
     root.classList.toggle('immersive', name === 'viewer')
+    /* 登录屏底下是深色虚化照片，而画布外那 0.5% 的安全边露的是根容器底色。
+       不同步这个类的话，登录页四周会镶一圈浅灰 —— 用户看到的就是「背景没有全屏」。
+       （:has() 在 Chrome 80 内核上不支持，所以走 JS 打类，不靠 CSS 选择器。） */
+    root.classList.toggle('on-login', name === 'login')
     if (name !== 'viewer') { stopPlay(); stopMedia() }
     /* 切换屏幕改的是 .active，DOM 节点本身没重建 ——
        isVis() 靠 .screen.active 判定可见，所以「哪些卡片可选」整体变了。
@@ -1377,8 +1401,8 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       + '<div><b>行影集</b><small>TrailSnap</small></div></div>'
     h += `<h1>${remembered ? '欢迎回来' : '连接你的照片库'}</h1>`
     h += `<p class="lead">${remembered
-      ? '本机已存好服务器与账号，选到「登录」按 OK 直接进入。'
-      : '填写 NAS 上行影集服务的地址和账号。地址与密码只需输一次，之后电视会记住。'}</p>`
+      ? (SAVE_PASS ? '本机已存好服务器、账号和密码，选到「登录」按 OK 直接进入。' : '本机已存好服务器与账号，密码需重新输入。')
+      : '填写 NAS 上行影集服务的地址和账号。想省掉以后每次输密码，记得打开「记住密码」。'}</p>`
 
     if (remembered) {
       h += '<div class="frow remrow" data-row="已记住">'
@@ -1394,6 +1418,15 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     h += '<div class="frow" data-row="服务器" data-default="1">' + field('server', '服务器', FIELDS.server) + '</div>'
     h += '<div class="frow" data-row="账号">' + field('user', '账号', FIELDS.user) + '</div>'
     h += '<div class="frow" data-row="密码">' + field('pass', '密码', FIELDS.pass) + '</div>'
+    /* 「记住密码」开关（本分支特有，上游不提供）。
+       位置放在密码行下面、紧挨着，因为它是「密码要不要留在本机」的直接决定项。
+       默认关闭，与上游的安全策略一致；用户显式勾选后才落盘。 */
+    h += '<div class="frow lg-savepass" data-row="记住密码">'
+    h += `<button class="f chk${SAVE_PASS ? ' on' : ''}" data-act="savepass" data-label="记住密码">`
+    h += `<span class="chkbox">${SAVE_PASS ? '✓' : ''}</span>`
+    h += '<b>记住密码</b>'
+    h += `<small>${SAVE_PASS ? '下次开机直接进' : '本机明文保存，共用设备请勿开启'}</small>`
+    h += '</button></div>'
     h += '</div>'
 
     h += '<div class="frow lg-actions" data-row="登录">'
@@ -1617,6 +1650,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     LOGGED = true
     saveCred()
     CRED = loadCred()
+    SAVE_PASS = !!(CRED && CRED.save)
     await loadCore()
     stack = ['home']
     renderHome()
@@ -1630,15 +1664,20 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     LOGGED = false
     try { deps.logout() } catch { /* ignore */ }
     stack = ['login']
+    // 退出登录：CRED 还留着，界面要按「已记住」重新渲染，密码回填取决于用户是否勾了记住
+    CRED = loadCred()
+    if (CRED) { FIELDS.server = CRED.server; FIELDS.user = CRED.user; FIELDS.pass = CRED.pass }
+    SAVE_PASS = !!(CRED && CRED.save)
     renderLogin()
     show('login')
     ensure()
-    say('已退出登录 · 账号密码已保留，点「登录」即可')
+    say(SAVE_PASS ? '已退出登录 · 账号密码已保留' : '已退出登录 · 账号已保留，密码需重新输入')
   }
 
   function forgetCred() {
     clearCred()
     CRED = null
+    SAVE_PASS = false
     FIELDS.user = ''
     FIELDS.pass = ''
     renderLogin()
@@ -6194,6 +6233,28 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       case 'useserver': useServer(el.getAttribute('data-url') || ''); break
       case 'login': void doLogin(); break
       case 'logout': doLogout(); break
+      /* 「记住密码」开关：切换状态并立刻落盘 / 抹除。
+       勾上 = 把当前密码写进本机；取消 = 连同旧记录里的密码一起清掉（不只是不再写）。 */
+      case 'savepass': {
+        SAVE_PASS = !SAVE_PASS
+        el.classList.toggle('on', SAVE_PASS)
+        const box = el.querySelector('.chkbox')
+        if (box) box.textContent = SAVE_PASS ? '✓' : ''
+        const tip = el.querySelector('small')
+        if (tip) tip.textContent = SAVE_PASS ? '下次开机直接进' : '本机明文保存，共用设备请勿开启'
+        if (SAVE_PASS) {
+          if (!FIELDS.pass) say('先填好密码，再打开这个开关', 2600, true)
+          else saveCred()
+        } else {
+          // 取消勾选：连已经存下的密码一起抹掉，不能只是「以后不再写」
+          FIELDS.pass = ''
+          const input = el.closest('.lg-card')?.querySelector<HTMLInputElement>('input.tin[type="password"]')
+          if (input) input.value = ''
+          saveCred()
+          say('已清除本机保存的密码')
+        }
+        break
+      }
       case 'forget': forgetCred(); break
       case 'forgetall': doLogout(); forgetCred(); break
       default: say(el.getAttribute('data-msg') || '这个功能暂时没有')
@@ -6562,9 +6623,16 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   /* 电视过扫描补偿（这是「卡片被切、左侧信息被遮挡」的真正原因）：
      几乎所有电视——尤其是内置 Android 的整机——都会把画面四周裁掉 1%~3%，
      但 WebView 仍按整幅尺寸排版：贴着边缘画的内容就永远看不见。
-     这里整幅画布四周各留 2%（TV_SAFE=0.04），内容永远落在可视区内。
-     留边颜色和页面底色一致（首页浅灰 / 查看器纯黑），肉眼看不出来。 */
-  const TV_SAFE = 0.04
+     所以整幅画布要缩一点，给四周留出安全边。
+
+     但这个比例必须**很小**，而且不能拍脑袋定：
+       · 留白 = W × (1-s) ≈ W × 0.02×2，在 4K 上是肉眼可见的一大圈白边，
+         界面上看就是「没有全屏」。用户第一眼就会觉得是用错了分辨率。
+       · 现代 Sony / LG / 三星电视的「自动显示区域」基本已经把过扫描关掉了，
+         HDMI 输入默认就是 1:1 点对点，根本不需要这么大的余量。
+     0.01 → 四周各 0.5%（1080p 约 5px、4K 约 10px）：真有过扫描也能挡住，
+     换成「点对点」模式下则几乎看不见，画面视觉上就是铺满的。 */
+  const TV_SAFE = 0.01
 
   function fit() {
     const frame = q('.tv-frame') as HTMLElement | null

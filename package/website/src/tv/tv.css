@@ -33,10 +33,22 @@
     radial-gradient(780px 470px at 4% -8%, rgba(0,113,227,.10), transparent 64%),
     radial-gradient(700px 430px at 99% 106%, rgba(140,110,255,.09), transparent 66%);
 }
-/* 画布四周留了 2% 的过扫描安全边（见 tvEngine 的 fit()），留边颜色要跟当前场景一致：
-   首页浅灰看不出来，进查看器要变成纯黑，否则大图四边会镶一圈浅灰。 */
+/* 画布四周留了 0.5% 的过扫描安全边（见 tvEngine 的 fit()，TV_SAFE=0.01）。
+   留边露出来的是 .tv-app 自己的底色，所以底色必须跟当前场景一致：
+     · 首页 / 列表：浅灰，和页面一致，看不出来；
+     · 登录页：背景是深色虚化照片，如果露浅灰就会镶一圈白边 —— 改成深色；
+     · 查看器：纯黑。
+   这一层原来是浅灰写死的，登录页四周那圈「没铺满」的白边就是它。 */
 .tv-app.immersive{ background:#0a0b0e;}
 .tv-app.immersive::before{ display:none;}
+/* 登录屏激活时，根容器同步转深色，把 0.5% 的安全边吃进背景里。
+   不用 :has() —— 电视 WebView 内核约 Chrome 80，不支持，会整条失效；
+   改由 show() 在切屏时打一个 .on-login 类（见 tvEngine）。 */
+.tv-app.on-login{ background:#20242c;}
+.tv-app.on-login::before{ display:none;}
+/* 画布本体也要跟着转深色：登录页背景照片万一因为缩放比取整而差半个像素，
+   露出的就是这一层，浅灰会在深色照片边上非常刺眼。 */
+.tv-app.on-login .tv-frame{ background:#20242c;}
 .tv-app button{ font:inherit; color:inherit; background:none; border:0; cursor:pointer; padding:0; }
 .tv-app img{ display:block; }
 .tv-app h1, .tv-app h2, .tv-app h3, .tv-app p, .tv-app ul{ margin:0; padding:0; }
@@ -761,6 +773,23 @@
   border:2px solid #fff; border-top:0; border-left:0; transform:rotate(42deg); border-radius:1px;}
 .tv-app .remember b{ display:block; font-size:13px; font-weight:600;}
 .tv-app .remember small{ display:block; font-size:11px; color:var(--dim); margin-top:2px;}
+
+/* ---- 「记住密码」开关（本分支特有，见 tvEngine 里 savepass 的说明）----
+   视觉跟上面那张「已记住上次登录」卡片同一套语言，但刻意做得更轻：
+   它是一个「可选动作」，不该抢走登录按钮的注意力。
+   未勾选时用中性灰（表示「默认不保存」），勾选后变品牌蓝 + 对勾。 */
+.tv-app .lg-savepass{ margin-top:4px;}
+.tv-app .lg-savepass .chk{ display:flex; align-items:center; width:100%; height:50px; padding:0 16px;
+  border-radius:14px; background:rgba(0,0,0,.032); border:1px solid var(--line2);
+  text-align:left; transition:background .12s, color .12s;}
+.tv-app .lg-savepass .chk .chkbox{ width:20px; height:20px; flex:0 0 20px; border-radius:6px;
+  border:1.5px solid rgba(0,0,0,.20); background:#fff; color:#fff;
+  font-size:13px; font-weight:700; line-height:17px; text-align:center; margin-right:12px;}
+.tv-app .lg-savepass .chk.on{ background:rgba(0,113,227,.07); border-color:rgba(0,113,227,.18);}
+.tv-app .lg-savepass .chk.on .chkbox{ background:var(--tv-blue); border-color:var(--tv-blue);}
+.tv-app .lg-savepass .chk b{ display:block; font-size:13px; font-weight:600;}
+.tv-app .lg-savepass .chk small{ display:block; font-size:11px; color:var(--dim); margin-top:2px;}
+.tv-app .lg-savepass .chk.is-focus{ transform:none; box-shadow:0 0 0 3px var(--tv-blue), var(--sh2);}
 .tv-app .lg-tip{ margin-top:4px; font-size:12.5px; color:var(--dim2); line-height:1.75;}
 .tv-app .lg-tip b{ color:var(--ink2); font-weight:600;}
 .tv-app .found{ display:flex;  align-items:center; margin-top:4px; flex-wrap:wrap;}
