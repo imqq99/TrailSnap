@@ -9,6 +9,9 @@
   --surface:#fff; --tint:rgba(0,0,0,.045);
   --tv-blue:#0071e3;
   --ease:cubic-bezier(.22,1,.36,1);
+  /* 当前屏幕的缩放比，由 fit() 在 JS 里写入（4K 电视约 2.88，1080p 约 1.44）。
+     给个 1 兜底：万一 JS 还没跑到，CSS 里引用它也不会失效。 */
+  --tv-scale:1;
   --sh1:0 1px 2px rgba(0,0,0,.04), 0 2px 8px rgba(0,0,0,.04);
   --sh2:0 10px 26px rgba(0,0,0,.10);
   --sh3:0 26px 54px rgba(0,0,0,.16);
@@ -1360,16 +1363,43 @@
   box-shadow:0 12px 30px rgba(16,24,40,.18), 0 0 0 2px var(--tv-blue);}
 .tv-app :is(.pc,.pmore,.tilecard,.catcard,.fpbig,.quad,.hero).is-focus::after{ display:none;}
 
-/* ============================================================
-   beta1.0 修正 · 电视端收口（本节必须放在文件最后，覆盖上面所有历史规则）
+/* beta1.0 修正 · 电视端收口（本节必须放在文件最后，覆盖上面所有历史规则）
    ------------------------------------------------------------
    1) 大图卡片焦点不再缩放：1080p 下每缩放一次都要重新栅格化整张照片，
       电视 GPU 扛不住，遥控器连按时就是明显掉帧。改成「描边 + 投影」，视觉几乎一样。
    2) 去掉全部 backdrop-filter：这是电视 WebView 上最贵的一项合成，
       磨砂玻璃在电视上收益很低、代价很高。改用不透明度更高的纯色底。
+   3) 焦点环的过渡只保留「颜色/阴影」这类便宜的属性：
+      原来 .f 上挂了 transform .22s + box-shadow .22s + filter .22s 四条过渡，
+      而卡片本身并不位移（.is-focus 已经 transform:none），
+      却仍要每帧合成一条过渡动画 —— 遥控器连按就是一串排队的动画，
+      首页 hero / 照片墙这类「整面照片」的屏上尤其明显。
+      这里把无位移的卡片过渡全部收掉，焦点靠 ::after 的描边即时切换，
+      「按下去立刻有反应」反而更跟手。 */
    ============================================================ */
 .tv-app :is(.pc,.pmore,.tilecard,.catcard,.fpbig,.quad,.hero).is-focus{ transform:none;}
 .tv-app :is(.alcard,.fpcard,.tcard,.memc).is-focus :is(.cover,.fcover,.tpic,.mtop){ transform:none;}
+
+/* ---- 焦点过渡收口（见本节第 3 条） ----
+   这些卡片焦点态本来就是 transform:none，那条 transform .22s 过渡纯属白烧 GPU。
+   只留 background / color（合成代价极低），阴影与描边改成瞬时切换 ——
+   遥控器连按时的观感是「一按就到位」，而不是「一串动画慢慢追」。 */
+.tv-app :is(.pc,.pmore,.tilecard,.catcard,.fpbig,.quad,.hero,
+            .alcard,.fpcard,.tcard,.memc,.chip,.tab,.btn2,.ipg,.ipbtn,
+            .pchip,.dockbtn,.vact,.roll,.rollmore,.fpbar){
+  transition: background .1s, color .1s;
+}
+/* 大图 / 照片面：图像解码本身已经够重，再叠过渡只会掉帧，直接零过渡 */
+.tv-app :is(.pc,.pmore,.tilecard,.catcard,.fpbig,.quad,.hero,
+            .alcard,.fpcard,.tcard,.memc){ transition: none; }
+
+/* 焦点环原本靠 box-shadow 的 inset 描边，配合上面收掉的过渡会有一帧「从无到有」的闪烁。
+   改成 ::after 常驻（transparent），只切颜色 —— 不新增合成层，也不触发重排。
+   注意：各卡片自己的 `::after{ transition: box-shadow .18s }` 必须在这里一并清掉，
+   否则照片墙 300 个格子上会同时挂 300 条待命动画，切一次焦点就要合成 300 次。 */
+.tv-app .f::after{ transition:none; }
+.tv-app .pc::after,
+.tv-app .frow > .f::after{ transition:none; }
 
 .tv-app :is(.dockbtn,.memc .mbadge,.fpcard .fwhen,.tnum,.lg-card.onphoto,.modal,
             .vact,.vinfo,.vmedia .vkind,.vmedia .vplaymark,.fpfcov .fpcnt,.hero .badge2){

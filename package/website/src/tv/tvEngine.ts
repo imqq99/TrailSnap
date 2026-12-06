@@ -229,14 +229,84 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     error: '',
   }
 
-  /** 电视屏上缩略图必须用 medium（预览大图），small 是列表用的 480px 小图，
-   *  放到 1080p/4K 上会糊成一片。 */
-  function thumb(id: string, size: 'small' | 'medium' = 'medium'): string {
+  /* ---- 缩略图尺寸：默认一律用 small ----
+     服务端两档的实际含义（见 server config_manager）：
+       small  = thumbnail_size，长边 250px  —— 列表 / 网格用的真·缩略图
+       medium = preview_size，  长边 1440px —— 大图预览（相当于原图缩小版）
+     以前 thumb() 默认 medium，于是照片墙 193×112 的格子也在拉 1440px 的图：
+     一张解码后约 1440×1080×4 ≈ 6MB 显存/内存，300 张就是 1.8GB —— 电视根本放不下，
+     WebView 只能不停回收再重解码，表现就是遥控器一动就顿、图片半天不出来。
+     现在默认 small（一辆屏 300 张 ≈ 40MB，完全放得下），
+     只有「真的要铺满大屏」的地方（首页 hero、播放器主图、全屏查看）才显式传 medium。 */
+  function thumb(id: string, size: 'small' | 'medium' = 'small'): string {
     return id ? thumbnailUrl(id, size) : ''
   }
-  function imgHtml(src: string, cls = ''): string {
-    if (src) return `<img${cls ? ` class="${cls}"` : ''} src="${esc(src)}" alt="" loading="lazy" decoding="async">`
-    return `<span class="tv-ph${cls ? ` ${cls}` : ''}"></span>`
+
+  /* ---- 照片墙格子该取哪一档 ----
+     这是「既清楚又不卡」的关键取舍，必须按屏幕真实像素算，而不是拍脑袋定一档：
+
+       · 界面先按 1280×720 排，再整体 scale(s) 放大。
+         1080p 电视 s ≈ 1.44；4K 电视 s ≈ 2.88。
+       · 格子在 CSS 里是 176×118（中图），屏上真实占用 = 176×s × 118×s。
+         1080p ≈ 253×170 → small（长边 250）刚好；
+         4K    ≈ 507×340 → small 会被放大两倍，明显糊；
+                            medium（长边 1440）解码后约 6MB/张，300 格 ≈ 1.8GB，放不下。
+       · 所以按格子尺寸 + 缩放比算出「这一格真正需要多少像素」，再决定档位：
+           需要 ≤ 300px  → small（250）
+           需要 >  300px → medium（1440，只给「大图」格子用，且这一档格子数量本来就少）
+         中图/小图在 4K 上仍然走 small：虽然略微偏软，但换来的是一屏 40MB 的解码内存，
+         能稳稳放住 —— 卡顿的代价远大于「不够锐」。
+         只有「大图」格子（238×158，4K 下 ≈ 685×455）才值得上 medium。 */
+  /* 阈值说明（按格子 CSS 宽度 × 屏幕缩放比 = 屏上真实像素）：
+       大图格子 238 CSS px
+         1080p  s ≈ 1.44  →  343 真实像素 → small(250) 够用，略软但可接受
+         4K     s ≈ 2.88  →  685 真实像素 → small 会明显糊，必须 medium
+       临界点取 560：343 < 560 < 685，两档都能落在正确侧。
+       中图(176) / 小图(82) 在两种屏上分别只有 253 / 236 像素，一律 small。 */
+  function tileSize(): 'small' | 'medium' {
+    if (WALL.size !== 'l') return 'small'
+    /* 首次渲染时 fit() 可能还没跑完（SCALE 仍是 1），按 1080p 兜底 ——
+       宁可先取 small，也不要误判成 1 而在 4K 上一直用错档。
+       真机上 renderPhotos() 都在 onMounted 之后，SCALE 已经是真实值。 */
+    const s = SCALE > 1.05 ? SCALE : 1.44
+    return (238 * s) > 560 ? 'medium' : 'small'
+  }
+  /* ---- 图片的加载时机 ----
+     这里刻意**不写** loading="lazy"：
+       · Chrome 77 才实现它，部分电视 WebView 内核偏老 / 行为不一致；
+       · 更要紧的是「lazy」的含义是「快进视野了才开始请求」——
+         遥控器往下按一下，才刚开始发请求，用户看到的是满地浅灰占位，
+         这就是「图片半天不出来」的直接观感。
+     现在改成两档：
+       · 前 120 张（大约首屏 + 往下六七屏）用 eager，页面一画完就并行去取；
+       · 再往后的保持默认（既不 eager 也不限制），避免一次给 300+ 个请求。
+     真正的「下一屏预先拉好」靠 prefetchAround()，它不动 DOM、不占布局。 */
+  function imgHtml(src: string, cls = '', eager = false): string {
+    if (!src) return `<span class="tv-ph${cls ? ` ${cls}` : ''}"></span>`
+    const attr = eager ? ' loading="eager"' : ''
+    return `<img${cls ? ` class="${cls}"` : ''} src="${esc(src)}" alt=""${attr} decoding="async">`
+  }
+
+  /* ---- 预取即将进入视野的图 ----
+     电视上「按到下一页才一张张往外冒」的观感很差；而 loading="lazy" 在部分老 WebView 上
+     要滚到跟前才开始发请求 —— 一滚就白等一轮网络往返。
+     这里在整屏画完之后，把「焦点再往下走两三行能看到」的图提前丢给 <img> 预加载，
+     用户真按到那里时浏览器直接命中缓存。只预取、不动 DOM，不占布局也不影响焦点。 */
+  function prefetchAround(srcs: string[], max = 18) {
+    if (!srcs.length) return
+    try {
+      const seen: Record<string, 1> = {}
+      let n = 0
+      for (let i = 0; i < srcs.length && n < max; i++) {
+        const s = srcs[i]
+        if (!s || seen[s]) continue
+        seen[s] = 1
+        const im = new Image()
+        im.decoding = 'async'
+        im.src = s
+        n++
+      }
+    } catch { /* 预取失败不影响主流程 */ }
   }
 
   /* ---- 地点：一律市 + 区县两级 ----
@@ -511,19 +581,56 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   function dockOpen(): boolean {
     return !!q('#tv-dock')?.classList.contains('open')
   }
+  /* ---- 可见性判定 + 祖先链缓存 ----
+     collect() 一次要给几百个卡片判可见性，每个都逐层上溯到 body 查 display / .screen.active。
+     照片墙 300 张 × 祖先链 7 层 = 2100 次 parentElement 遍历 + classList 查询，
+     每次按键都重跑一遍 —— 老电视 WebView 上这就是「按了要顿一下」的主要 CPU 开销。
+     同一次 collect 内，兄弟卡片共享绝大多数祖先：把结果按祖先节点记下来，
+     后来者直接命中，遍历量降到接近每张卡片 1 层。 */
+  let VIS_CACHE: Map<Node, boolean> | null = null
+
   function isVis(el: HTMLElement): boolean {
     const m = q('#tv-modal')
     if (m && m.contains(el) && !m.classList.contains('open')) return false
+    const cache = VIS_CACHE
+    const cacheable = !!cache
+    const chain: HTMLElement[] = []
     let n: HTMLElement | null = el
+    let result = true
     while (n && n !== document.body) {
-      if (n.style && n.style.display === 'none') return false
-      if (n.classList?.contains('screen') && !n.classList.contains('active')) return false
+      if (cacheable && cache!.has(n)) { result = cache!.get(n)!; break }
+      chain.push(n)
+      if (n.style && n.style.display === 'none') { result = false; break }
+      if (n.classList?.contains('screen') && !n.classList.contains('active')) { result = false; break }
       n = n.parentElement
     }
-    return true
+    if (cacheable) for (let i = 0; i < chain.length; i++) cache!.set(chain[i], result)
+    return result
+  }
+
+  /** 焦点元素 → 分组坐标。collect() 里顺手建好，
+   *  之后 ensure / locate / onClick / onFocusIn 直接查表，
+   *  不再对 groups 做「逐组 indexOf」的线性扫描（300 张照片时是几万次比较）。 */
+  let groupIndex: Map<HTMLElement, { g: number; c: number }> | null = null
+
+  /** 焦点结构（哪些元素可被遥控器选中）变了没有。
+   *  只有重画页面 / 展开收起面板 / 切换屏幕这些操作会真的改动它；
+   *  而「按一下方向键」只移动焦点，结构不变 —— 那种情况下没必要把整屏的 .f 重新扫一遍。
+   *  所有 innerHTML 写入都走 html() 统一置脏，另外 ensure() 里还有兜底校验
+   *  （焦点元素查不到坐标也会强制重扫），漏标记不会造成焦点错位。 */
+  let layoutDirty = true
+  function touchLayout() { layoutDirty = true }
+
+  /** 写页面内容的唯一入口：setHtml(host, str)。顺带把焦点结构标记为「需要重扫」。
+   *  比 let 各处裸写 innerHTML 再补一句 touchLayout() 更不容易漏。 */
+  function setHtml(host: HTMLElement | null, str: string) {
+    if (!host) return
+    host.innerHTML = str
+    layoutDirty = true
   }
 
   function collect() {
+    VIS_CACHE = new Map()
     const hosts: HTMLElement[] = []
     if (modalOpen()) {
       const m = q('#tv-modal')
@@ -534,33 +641,71 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       const scr = curScreen()
       if (scr) hosts.push(scr)
     }
+
+    /* 一次扫描收两组东西：
+         ① rows：本屏所有可见的 .frow（按 DOM 顺序），决定分组的顺序；
+         ② 每个 .f 归到「最近的那个 .frow」。 */
     const rows: HTMLElement[] = []
+    const rowAt: Map<HTMLElement, number> = new Map()
     hosts.forEach(h => {
-      Array.from(h.querySelectorAll<HTMLElement>('.frow')).filter(isVis).forEach(r => rows.push(r))
+      Array.from(h.querySelectorAll<HTMLElement>('.frow')).forEach(r => {
+        if (!isVis(r)) return
+        rowAt.set(r, rows.length)
+        rows.push(r)
+      })
     })
+
     /* 一个 .f 只能属于一个分组。
        以前这里直接 rows.map(r => r.querySelectorAll('.f'))，而工具带里嵌着子行
        （.frow.phtools 里又套了 .frow.chips.phtabs），父行会把子行的 chip 一起收进来 ——
        同一个 chip 同时出现在父组和子组里，ensure() 每次都先在父组里把它找回来，
        于是「按 ▼」永远落回同一颗 chip，遥控器按多少次都不动（用户实测连按 14 次纹丝不动）。
-       现在按「最近的 .frow 祖先是不是自己」分家：一个元素只归一组。 */
-    groups = rows.map(r => Array.from(r.querySelectorAll<HTMLElement>('.f')).filter(isVis)
-      .filter(el => el.closest('.frow') === r))
-      .filter(g => g.length > 0)
-    // 不在任何 .frow 里的卡片也要收进来。
-    // 足迹的 NO.01 头条大卡、统计页的地方排行、以及各种单独摆的按钮，
-    // 以前因为「找不到所在的 .frow」被整组丢掉 —— 表现就是遥控器怎么按都选不中。
-    // 这里给每个落单的卡片补一个只有它自己的组，方向键靠几何位置照样能走到。
+       现在按「最近的 .frow 祖先是不是自己」分家：一个元素只归一组。
+
+       优化点：原先是「先按行查一遍 .f、再全屏查一遍 .f」，等于同一批元素被 querySelectorAll
+       扫两次、isVis 也判两次。现在只扫一遍：遍历所有 .f，用 closest('.frow') 决定归属 ——
+       最近的那个行就是它的家，正好等价于原来那条 filter，但少一整轮 DOM 遍历。
+       最近的 .frow 不可见（例如收起的子行）时跳过，和原语义一致。 */
+    const buckets: HTMLElement[][] = rows.map(() => [])
+    const orphans: HTMLElement[][] = []
     hosts.forEach(h => {
-      Array.from(h.querySelectorAll<HTMLElement>('.f')).filter(isVis).forEach(el => {
-        if (el.closest('.frow')) return
-        groups.push([el])
+      Array.from(h.querySelectorAll<HTMLElement>('.f')).forEach(el => {
+        if (!isVis(el)) return
+        const fr = el.closest('.frow') as HTMLElement | null
+        if (fr) {
+          const at = rowAt.get(fr)
+          if (at === undefined) return          // 最近的行不可见 → 这个元素也不参与
+          buckets[at].push(el)
+          return
+        }
+        // 不在任何 .frow 里的卡片也要收进来。
+        // 足迹的 NO.01 头条大卡、统计页的地方排行、以及各种单独摆的按钮，
+        // 以前因为「找不到所在的 .frow」被整组丢掉 —— 表现就是遥控器怎么按都选不中。
+        // 这里给每个落单的卡片补一个只有它自己的组，方向键靠几何位置照样能走到。
+        orphans.push([el])
       })
     })
+
+    groups = buckets.filter(g => g.length > 0)
+    for (let i = 0; i < orphans.length; i++) groups.push(orphans[i])
+
     if (gi >= groups.length) gi = groups.length - 1
     if (gi < 0) gi = 0
     if (groups[gi] && ci >= groups[gi].length) ci = groups[gi].length - 1
     if (ci < 0) ci = 0
+
+    /* 顺手建「元素 → 坐标」索引。这一步本来就要遍历全部 .f，等于白送；
+       建好之后 ensure / locate / onClick / onFocusIn 都是 O(1) 查表，
+       不必再对 groups 做逐组 indexOf —— 300 张照片时那是每次按键几万次比较。 */
+    const idx: Map<HTMLElement, { g: number; c: number }> = new Map()
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i]
+      for (let j = 0; j < g.length; j++) idx.set(g[j], { g: i, c: j })
+    }
+    groupIndex = idx
+    VIS_CACHE = null
+    bandsCache = null
+    layoutDirty = false
   }
 
   /** el 相对 rootEl 内容区的偏移。
@@ -573,50 +718,124 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
    *  而 scrollTop / offsetHeight 是未缩放的 CSS 像素，两者混用必须除掉这个系数。 */
   let SCALE = 1
 
-  function offsetOf(el: HTMLElement, rootEl: HTMLElement) {
-    const a = el.getBoundingClientRect()
-    const b = rootEl.getBoundingClientRect()
-    const k = SCALE || 1
-    return {
-      x: (a.left - b.left) / k + (rootEl.scrollLeft || 0),
-      y: (a.top - b.top) / k + (rootEl.scrollTop || 0),
-    }
+  /* ---- 一次测量、批量写回 ----
+     老写法 scrollToFocus() 每按一次键要：closest('.pscroll') → 2 次 getBoundingClientRect →
+     offsetHeight → scrollTop → clientHeight，再顺祖先链每层读 scrollHeight/clientHeight/
+     scrollWidth/clientWidth/offsetWidth。这些全是「读布局」，而其中任何一次读都可能
+     让 WebView 先 flush 一遍排布；中间又夹着 sc.scrollTop = … 这种「写」，写完整棵树失效、
+     下一次读再 flush 一次 —— 一次按键触发 5~8 次全量重排，遥控器连按就是一顿一顿的。
+     现在拆成两段：先在纯读阶段把所有要用的数字一次性量完（期间一个字都不写），
+     把「该滚到哪」算成纯数值，最后统一在写阶段赋值。读写不再交错，重排只剩一次。 */
+  interface Measure {
+    /** 焦点框在 .pscroll 内容坐标里的上沿 / 高度 */
+    top: number
+    height: number
+    width: number
+    /** 需要纵向滚动时，目标 scrollTop；null 表示不用动 */
+    nextTop: number | null
+    /** 需要横向滚动时，目标 scrollLeft；null 表示不用动 */
+    nextLeft: number | null
+    /** 横向滚动的目标容器（scrollLeft 写到它身上） */
+    hBox: HTMLElement | null
   }
 
-  function scrollToFocus(el: HTMLElement) {
-    const sc = el.closest('.pscroll')
+  function measureFocus(el: HTMLElement): Measure | null {
+    const k = SCALE || 1
+    const a = el.getBoundingClientRect()
+    const m: Measure = {
+      top: 0, height: a.height / k, width: a.width / k,
+      nextTop: null, nextLeft: null, hBox: null,
+    }
+
+    // ① 纵向：最近的 .pscroll
+    const sc = el.closest('.pscroll') as HTMLElement | null
     if (sc) {
-      const p = offsetOf(el, sc as HTMLElement)
-      const top = p.y
-      const bottom = p.y + el.offsetHeight
+      const b = sc.getBoundingClientRect()
+      const top = (a.top - b.top) / k + (sc.scrollTop || 0)
+      m.top = top
       const pad = 26
       const headroom = 54
-      if (top - pad < sc.scrollTop) sc.scrollTop = Math.max(0, top - pad - headroom)
-      else if (bottom + pad > sc.scrollTop + sc.clientHeight) sc.scrollTop = bottom + pad - sc.clientHeight
+      if (top - pad < sc.scrollTop) m.nextTop = Math.max(0, top - pad - headroom)
+      else if (top + m.height + pad > sc.scrollTop + sc.clientHeight) {
+        m.nextTop = top + m.height + pad - sc.clientHeight
+      }
     }
-    // 横向滚动：chips 条 / 横滑货架 / 竖向小列表
-    let sh = el.parentElement
+
+    // ② 横向：chips 条 / 横滑货架 / 竖向小列表
+    let sh: HTMLElement | null = el.parentElement
     while (sh && sh !== document.body) {
       const cls = sh.classList
       if (cls) {
-        if (sh.scrollHeight > sh.clientHeight + 4 && cls.contains('vscroll')) {
-          const sy = offsetOf(el, sh).y
-          const h = el.offsetHeight
-          if (sy < sh.scrollTop + 4) sh.scrollTop = Math.max(0, sy - 8)
-          else if (sy + h > sh.scrollTop + sh.clientHeight - 4) sh.scrollTop = sy + h - sh.clientHeight + 8
+        if (cls.contains('vscroll') && sh.scrollHeight > sh.clientHeight + 4) {
+          const b = sh.getBoundingClientRect()
+          const sy = (a.top - b.top) / k + (sh.scrollTop || 0)
+          const h = m.height
+          if (sy < sh.scrollTop + 4) { if (m.nextTop === null) m.nextTop = Math.max(0, sy - 8) }
+          else if (sy + h > sh.scrollTop + sh.clientHeight - 4) {
+            if (m.nextTop === null) m.nextTop = sy + h - sh.clientHeight + 8
+          }
         }
-        if (sh.scrollWidth > sh.clientWidth + 4 &&
-          (cls.contains('shelf') || cls.contains('chips') || cls.contains('vstrip') ||
-            cls.contains('ipgroups') || cls.contains('ipvals'))) {
-          const sx = offsetOf(el, sh).x
-          const w = el.offsetWidth
-          if (sx < sh.scrollLeft + 16) sh.scrollLeft = Math.max(0, sx - 40)
-          else if (sx + w > sh.scrollLeft + sh.clientWidth - 16) sh.scrollLeft = sx + w - sh.clientWidth + 40
-          break
+        if (cls.contains('shelf') || cls.contains('chips') || cls.contains('vstrip') ||
+          cls.contains('ipgroups') || cls.contains('ipvals')) {
+          if (sh.scrollWidth > sh.clientWidth + 4) {
+            const b = sh.getBoundingClientRect()
+            const sx = (a.left - b.left) / k + (sh.scrollLeft || 0)
+            const w = m.width
+            let next: number | null = null
+            if (sx < sh.scrollLeft + 16) next = Math.max(0, sx - 40)
+            else if (sx + w > sh.scrollLeft + sh.clientWidth - 16) {
+              next = sx + w - sh.clientWidth + 40
+            }
+            if (next !== null) { m.nextLeft = next; m.hBox = sh }
+            break
+          }
         }
       }
       sh = sh.parentElement
     }
+    return m
+  }
+
+  /** 写阶段：只赋值，不读。hBox 先写、pscroll 后写，避免后写覆盖前者算出的位置。 */
+  function applyMeasure(el: HTMLElement, m: Measure) {
+    const sc = el.closest('.pscroll') as HTMLElement | null
+    if (sc && m.nextTop !== null && Math.abs(sc.scrollTop - m.nextTop) > 1) {
+      sc.scrollTop = m.nextTop
+    }
+    if (m.hBox && m.nextLeft !== null && Math.abs(m.hBox.scrollLeft - m.nextLeft) > 1) {
+      m.hBox.scrollLeft = m.nextLeft
+    }
+  }
+
+  function scrollToFocus(el: HTMLElement) {
+    const m = measureFocus(el)
+    if (m) applyMeasure(el, m)
+  }
+
+  /* ---- 滚动合并：一帧最多滚一次 ----
+     遥控器长按是「连发」，一次长按能在几百毫秒里吐十几下按键。
+     以前每一下都立刻量布局 + 立刻赋值 scrollTop，等于每一下都让 WebView 全量重排一次 ——
+     这才是「按着走不动、松手才跳一格」的直接原因。
+     现在拆开：
+       · 焦点环（class）保持同步切换 —— 按下去必须有即时反馈，这一下不能等；
+       · 滚动只记一个「待滚元素」，合并到下一帧统一做一次。
+     连按 10 下 = 10 次 class 切换 + 1 次滚动，而不是 10 次全量重排。
+     用 setTimeout(0) 而不是 requestAnimationFrame：部分电视 WebView 会节流/暂停 rAF，
+     页面不在前台时尤其明显；即便 rAF 真的被节流，setTimeout 也能兜住。 */
+  let scrollJob = 0
+  let scrollTarget: HTMLElement | null = null
+
+  function scheduleScroll(el: HTMLElement) {
+    scrollTarget = el
+    if (scrollJob) return
+    scrollJob = window.setTimeout(() => {
+      scrollJob = 0
+      const t = scrollTarget
+      scrollTarget = null
+      // 这一帧里页面可能已经被重画 / 切屏，元素掉了就别再量它
+      if (!t || !document.body.contains(t)) return
+      scrollToFocus(t)
+    }, 16)
   }
 
   function rectOf(el: HTMLElement) {
@@ -637,19 +856,37 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     focusEl = el
     if (!el.classList.contains('is-focus')) el.classList.add('is-focus')
     paintedEl = el
-    scrollToFocus(el)
+    scheduleScroll(el)
   }
 
   function ensure() {
+    /* 快路径：结构没变（没重画页面、没开关面板），且焦点元素还在、还有坐标 ——
+       那就不必把整屏的 .f 重新扫一遍，直接沿用上次的 groups 和索引。
+       遥控器连按时 90% 的调用都走这条路：原来每次按键都要 querySelectorAll 几百个卡片，
+       现在只剩「看焦点还在不在」这一次很轻的判定。 */
+    if (!layoutDirty && groupIndex && focusEl) {
+      const at = groupIndex.get(focusEl)
+      if (at && document.body.contains(focusEl) && isVis(focusEl)) {
+        gi = at.g
+        ci = at.c
+        paint()
+        return
+      }
+    }
+
     const live = !!focusEl && document.body.contains(focusEl) && isVis(focusEl)
     collect()
     if (live && focusEl) {
-      let hit = false
-      for (let i = 0; i < groups.length; i++) {
-        const j = groups[i].indexOf(focusEl)
-        if (j >= 0) { gi = i; ci = j; hit = true; break }
+      const at = groupIndex ? groupIndex.get(focusEl) : null
+      if (at) { gi = at.g; ci = at.c }
+      else {
+        let hit = false
+        for (let i = 0; i < groups.length; i++) {
+          const j = groups[i].indexOf(focusEl)
+          if (j >= 0) { gi = i; ci = j; hit = true; break }
+        }
+        if (!hit) focusEl = null
       }
-      if (!hit) focusEl = null
     }
     paint()
   }
@@ -658,7 +895,16 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     POS[curName()] = { g: gi, c: ci }
   }
 
+  /* 「这一行里都有哪些组」。
+     原来每次都 for 一遍全部 groups，每个元素还要做一次 closest() ——
+     照片墙 300 张 = 50 个组，行尾按一下左右就白跑 50 次 closest 加 50 次布局判定。
+     buildBands() 里已经把「组 → 第几条带」和「这条带含哪些组」都算好了，
+     并且存在 hrow → 带号 的 Map 里，这里直接 O(1) 取。 */
   function bandMembers(hrow: HTMLElement): number[] {
+    const b = buildBands()
+    const want = b.hrowAt.get(hrow)
+    if (want !== undefined && b.list[want]) return b.list[want]
+    // 兜底：这行不属于任何已登记的带（结构刚变、缓存过期），扫一遍
     const out: number[] = []
     for (let i = 0; i < groups.length; i++) {
       const e = groups[i][0]
@@ -676,19 +922,32 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     savePos()
   }
 
+  /* bands 只在焦点结构变化时才需要重建。
+     buildBands() 里原来用 keys.indexOf(hr) 找「这一行属于哪个横向带」，
+     组数一多就是 O(n²)；照片墙 300 张 = 50 个组，每次按 ▲▼ 要跑两千多次比较。
+     现在用 Map 做 O(1) 查，并且跟着 layoutDirty 一起缓存 —— 连按时不再重建。 */
+  let bandsCache: { list: number[][]; of: number[]; hrowAt: Map<HTMLElement, number> } | null = null
+
   function buildBands() {
+    if (bandsCache && !layoutDirty) return bandsCache
     const list: number[][] = []
-    const keys: (HTMLElement | null)[] = []
     const of: number[] = []
+    const at = new Map<HTMLElement, number>()
     for (let i = 0; i < groups.length; i++) {
       const e = groups[i][0]
       const hr = (e && e.closest) ? e.closest('[data-hrow]') as HTMLElement | null : null
-      let at = hr ? keys.indexOf(hr) : -1
-      if (at < 0) { list.push([i]); keys.push(hr); at = list.length - 1 }
-      else list[at].push(i)
-      of[i] = at
+      let idx = hr ? at.get(hr) : undefined
+      if (idx === undefined) {
+        if (hr) at.set(hr, list.length)
+        list.push([i])
+        idx = list.length - 1
+      } else {
+        list[idx].push(i)
+      }
+      of[i] = idx
     }
-    return { list, of }
+    bandsCache = { list, of, hrowAt: at }
+    return bandsCache
   }
 
   /** 上下走到头了：把焦点挪到相邻的「行」上（网格换行靠这个，否则分类一多就卡在行尾） */
@@ -707,14 +966,22 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
         if (bestScore > 0) { bestScore = 0; best = { g: g2, c: on } }
         return
       }
+      /* 原来这里对同一批卡片做了两轮 getBoundingClientRect：
+           第一轮 els.forEach 各量一次取最左，第二轮 midOf 又各量一次。
+         照片墙一行 6~8 张、往下还可能是「一整排行」，每按一次 ▲▼ 就是十几到几十次
+         强制布局读取。现在一次量完存下来，两轮都用同一份数据。 */
       let lo = Infinity
-      els.forEach(e => { lo = Math.min(lo, rectOf(e).left) })
-      els.forEach((e, j) => {
-        const c = midOf(e)
-        let sc = Math.abs(c.x - cur.x)
+      const xs: number[] = []
+      for (let j = 0; j < els.length; j++) {
+        const r = rectOf(els[j])
+        xs.push(r.left + r.width / 2)
+        if (r.left < lo) lo = r.left
+      }
+      for (let j = 0; j < xs.length; j++) {
+        let sc = Math.abs(xs[j] - cur.x)
         if (cur.x < lo - 48) sc += 420
         if (sc < bestScore) { bestScore = sc; best = { g: g2, c: j } }
-      })
+      }
     })
     if (!best) return false
     gi = (best as { g: number }).g
@@ -825,12 +1092,15 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15 8.4V6.2a2 2 0 0 0-2-2H6.6a2 2 0 0 0-2 2v11.6a2 2 0 0 0 2 2H13a2 2 0 0 0 2-2v-2.2"/><path d="M10.6 12h8.2M16.4 9.4 19 12l-2.6 2.6"/></svg>' +
       '<span class="dbt"><b>退出</b><small>换账号</small></span></button>' +
       '</div>'
+    touchLayout()
   }
   function openDock(focusFirst = true) {
     const dk = q('#tv-dock')
     if (!dk || dockOpen()) return
     renderDock()
     dk.classList.add('open')
+    // 悬浮条展开后多了一组可选卡片，焦点结构变了
+    touchLayout()
     ensure()
     if (focusFirst) {
       gi = 0; ci = 0; focusEl = groups[0]?.[0] || null
@@ -847,6 +1117,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     if (!dk || !dk.classList.contains('open')) return
     dk.classList.remove('open')
     clearTimeout(dockTimer)
+    touchLayout()
     if (restore) ensure()
   }
 
@@ -883,8 +1154,10 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     return `<button class="tab f${on ? ' on' : ''}" data-act="${act}" data-tab="${val}" data-label="${esc(label)}">${esc(label)}</button>`
   }
   function photoBtn(p: Photo, idx: number, cls = 'pc', label?: string) {
+    // 前 120 张立即加载（见 imgHtml 说明），再往后的交给浏览器的默认调度
+    const eager = idx < 120
     return `<button class="${cls} f" data-act="photo" data-idx="${idx}" data-label="${esc(label || '照片')}">` +
-      imgHtml(thumb(p?.id || '')) + kindBadge(p) + '</button>'
+      imgHtml(thumb(p?.id || '', tileSize()), '', eager) + kindBadge(p) + '</button>'
   }
 
   /* ================= Toast / 弹层 ================= */
@@ -992,19 +1265,30 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
 
   function show(name: ScreenName) {
     disarmExit()
+    // 切屏前把待滚的元素结算掉：它马上就要随屏隐藏了，留着也没意义
+    scrollTarget = null
+    if (scrollJob) { window.clearTimeout(scrollJob); scrollJob = 0 }
     closeDock(false)
     qa('.screen').forEach(el => el.classList.toggle('active', el.getAttribute('data-screen') === name))
     root.classList.toggle('immersive', name === 'viewer')
     if (name !== 'viewer') { stopPlay(); stopMedia() }
+    /* 切换屏幕改的是 .active，DOM 节点本身没重建 ——
+       isVis() 靠 .screen.active 判定可见，所以「哪些卡片可选」整体变了。
+       这里必须置脏，否则 ensure() 的快路径会沿用上一屏的分组，遥控器就按不动了。 */
+    touchLayout()
 
     const p = POS[name]
     if (p) { gi = p.g; ci = p.c; focusEl = null } else { gi = 0; ci = 0; focusEl = null }
     ensure()
     const dflt = S[name]?.querySelector<HTMLElement>('.frow[data-default] .f')
     if (dflt) {
-      for (let i = 0; i < groups.length; i++) {
-        const w = groups[i].indexOf(dflt)
-        if (w >= 0) { gi = i; ci = w; paint(); break }
+      const at = groupIndex ? groupIndex.get(dflt) : null
+      if (at) { gi = at.g; ci = at.c; paint() }
+      else {
+        for (let i = 0; i < groups.length; i++) {
+          const w = groups[i].indexOf(dflt)
+          if (w >= 0) { gi = i; ci = w; paint(); break }
+        }
       }
     }
     const sc = S[name]?.querySelector('.pscroll')
@@ -1129,7 +1413,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
 
     h += '<p class="lg-tip">遥控器选到某一栏按 <b>OK</b> 调出电视输入法，输完按 <b>返回</b> 收起</p>'
     h += '</div></div>'
-    host.innerHTML = h
+    setHtml(host, h)
 
     host.querySelectorAll('input.tin').forEach(node => {
       const input = node as HTMLInputElement
@@ -1306,10 +1590,15 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   }
 
   function closeModal() {
+    // 弹层里那个待滚元素马上要隐藏了，先丢掉，免得 16ms 后滚到一个看不见的节点上
+    scrollTarget = null
+    if (scrollJob) { window.clearTimeout(scrollJob); scrollJob = 0 }
     q('#tv-modal')?.classList.remove('open')
     if (paintedEl) paintedEl.classList.remove('is-focus')
     paintedEl = null
     focusEl = null
+    // 弹层收起后，可选集合从「弹层里的按钮」换回「当前屏的卡片」
+    touchLayout()
     ensure()
   }
 
@@ -1407,11 +1696,20 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
 
     const img = document.getElementById('tv-hero-img') as HTMLImageElement | null
     if (img) {
-      img.src = thumb(p.id)
+      /* hero 是首页最大的那块（4K 下约占 1500×900），这里必须用 medium。
+         thumb() 默认改成 small 之后，这处如果漏了就会变成「大图位塞一张 250px 小图」，
+         在 4K 屏上会糊成一片。显式传参，不依赖默认值。 */
+      img.src = thumb(p.id, 'medium')
       if (animate) {
+        /* 重放动画：原来是 remove class → 读 offsetWidth 强制同步布局 → add class。
+           那句读 offsetWidth 会让浏览器立刻把整页重算一遍 —— hero 区在 4K 上要重排上千个
+           元素的几何，正好撞在遥控器按键或轮播定时器上，就是那一下的顿。
+           改成「摘掉 class，下一帧再加回」：浏览器自己会在两帧之间把样式结算掉，
+           动画照样能从第一帧重放，但不再需要我们主动去逼它重排。 */
         img.classList.remove('flip')
-        void img.offsetWidth      // 强制重排，动画才能重放
-        img.classList.add('flip')
+        window.setTimeout(() => {
+          if (img.isConnected) img.classList.add('flip')
+        }, 16)
       }
     }
     const t = document.getElementById('tv-hero-title')
@@ -1470,7 +1768,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     h += '<div class="frow herof" data-row="历史上的今天" data-default="1">'
     h += `<button class="hero f" id="tv-hero" data-act="hero" data-label="${esc(heroTitle)}">`
     h += top
-      ? `<img id="tv-hero-img" src="${esc(thumb(top.id))}" alt="" loading="eager" decoding="async">`
+      ? `<img id="tv-hero-img" src="${esc(thumb(top.id, 'medium'))}" alt="" loading="eager" decoding="async">`
       : '<span class="tv-ph"></span>'
     h += '<div class="veil"></div>'
     h += `<div class="badge2" id="tv-hero-badge"><em></em>${OTD.length ? `往年今日 · ${OTD.length} 张` : '今天'}</div>`
@@ -1588,7 +1886,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     } else {
       h += '<div class="tv-nodata">到手机端「智能分类」跑一次识别，这里就会出现分类</div>'
     }
-    host.innerHTML = h
+    setHtml(host, h)
     startHeroRotate()
   }
 
@@ -1625,7 +1923,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   function renderCats() {
     const host = S.cats
     if (!host) return
-    if (CATS.group) { host.innerHTML = catGroupView(CATS.group); return }
+    if (CATS.group) { setHtml(host, catGroupView(CATS.group)); return }
     let h = topbar('智能分类',
       DATA.catGroups.length
         ? `${DATA.catGroups.length} 个分类组 · ${DATA.cats.length} 个细分类别 · 和网页版同一套标准`
@@ -1633,7 +1931,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       DATA.catGroups.length ? '点开一组看细分类别' : '')
     h += gridOf(DATA.catGroups.map(g => catGroupCard(g, 'grid')), 6, '分类组') ||
       '<div class="tv-nodata">还没生成智能分类。到手机端「智能分类」跑一次识别。</div>'
-    host.innerHTML = h
+    setHtml(host, h)
   }
 
   /** 组里的细分类别：按张数排序，点一张就是这个类别下的全部照片 */
@@ -1948,30 +2246,42 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     const btn = curScreen()?.querySelector<HTMLElement>('[data-act="wallmore"]')
     if (btn) btn.textContent = '正在加载…'
     /* 勾了区县：没有干净的 skip 分页（一次要横向合并多个区县），
-       直接把上限翻倍重取一遍，和集合页的「再看 600 张」是同一个思路。 */
+       直接把上限翻倍重取一遍，和集合页的「再看 600 张」是同一个思路。
+       这条路径拿不到「干净的第 from..to 区间」，只能整段重画。 */
     if (WALL.filters.districts.length) {
       WALL.dcap += 1200
       WALL.loadingMore = false
       await loadWall()
       const g0 = document.getElementById('tv-ph-grid')
-      if (g0) g0.innerHTML = photoGrid()
+      if (g0) { g0.innerHTML = photoGrid(); touchLayout(); syncTilesFromDom() }
       const sub0 = curScreen()?.querySelector('.psub')
       if (sub0) sub0.textContent = wallSub()
       return
     }
+    const from = WALL.list.length
+    let to = from
+    let grow = 0
     try {
       const params = pushFilters(sortParams(WALL.sort, WALL.dir), WALL.filters)
       const page = (await albumService.getAllPhotos(WALL.list.length, 300, params as any)) || []
       const seen = new Set(WALL.list.map(p => p.id))
       const add = page.filter(p => p && p.id && !seen.has(p.id))
       WALL.list = WALL.list.concat(add)
+      to = WALL.list.length
+      grow = to - from
       WALL.hasMore = page.length >= 300 && add.length > 0
     } catch {
       say('这一页没加载出来，再试一次', 2200, true)
     }
     WALL.loadingMore = false
-    const g = document.getElementById('tv-ph-grid')
-    if (g) g.innerHTML = photoGrid()
+    if (grow > 0) {
+      /* 关键：优先增量。已有那 300 个 <img> 一个都不动 —— 不销毁、不重建、不重下。
+         只有跨页同一天（需要回填上一行）这种边界情况才回退到整段重画。 */
+      if (!appendMoreTiles(from, to)) {
+        const g = document.getElementById('tv-ph-grid')
+        if (g) { g.innerHTML = photoGrid(); touchLayout(); syncTilesFromDom() }
+      }
+    }
     const sub = curScreen()?.querySelector('.psub')
     if (sub) sub.textContent = wallSub()
     // 新翻出来的这一批也要补地点，否则后面几十个日期条右侧全是空的
@@ -2044,9 +2354,31 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     h += ipPanel()
 
     h += '<div id="tv-ph-grid">' + photoGrid() + '</div>'
-    host.innerHTML = h
+    setHtml(host, h)
     // 重画之后 .dplace 是空的，用已补过的 metadata 再填一次（不重新请求）
     refreshDayPlaces('tv-ph-grid', WALL.list, WALL.view)
+    // 记下墙上最后一张，供下一次「加载更多」做增量（而不是再把整面墙推倒）
+    syncTilesFromDom()
+    prefetchWallHead()
+  }
+
+  /** 把照片墙前两三屏的图提前拉进缓存：首屏已经在解码，再往后 18 张先预热。
+   *  这样第一下按「▼」就往下走时，看到的是已经就位的图，而不是一片浅灰占位。 */
+  let prefetchedKey = ''
+  function prefetchWallHead() {
+    const head = WALL.list.slice(0, 40)
+    const urls: string[] = []
+    // 预取用的档位必须和真正渲染时一致，否则预取到的图和后面要的不是同一张，白费一次请求
+    const sz = tileSize()
+    for (let i = 0; i < head.length; i++) {
+      const id = String(head[i]?.id || '')
+      if (id) urls.push(thumb(id, sz))
+    }
+    // 同一批数据只预取一次，避免每次重画都把 18 张图重新请求一遍
+    const key = urls.length ? urls[0] + '|' + urls.length : ''
+    if (key && key === prefetchedKey) return
+    prefetchedKey = key
+    prefetchAround(urls, 18)
   }
 
   /* 右上角那三个数：时间跨度 / 城市数 / 张数。
@@ -2126,7 +2458,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       rough,
     }
     const el = curScreen()?.querySelector<HTMLElement>('#tv-wallmeta')
-    if (el) el.innerHTML = wallMetaHtml()
+    if (el) { el.innerHTML = wallMetaHtml(); touchLayout() }
     const sub = curScreen()?.querySelector<HTMLElement>('.psub')
     if (sub && curName() === 'photos') sub.textContent = wallSub()
   }
@@ -2156,6 +2488,150 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     return '<div class="frow gridmore">' +
       `<button class="btn2 f" data-act="wallmore" data-label="加载更多">${step} <i>›</i></button>` +
       `<span>已显示 ${WALL.list.length} 张</span></div>`
+  }
+
+  /* ============ 照片墙的增量渲染（「加载更多」卡顿的真正元凶） ============
+
+     原来的做法：追加一页之后 `grid.innerHTML = photoGrid()` —— 把整面墙推倒重来。
+     300 张变 600 张时，等于把 300 个已经解码好、正在显示着的 <img> 全部销毁，
+     再建 600 个新 <img> 从零开始请求。而服务端对缩略图下发的是
+     `Cache-Control: private, no-store`（私有照片不落盘），
+     所以那 300 张「重新下载」是真的重新走一遍网络：
+       · 主线程：销毁 300 + 创建 600 个节点，一次几秒的强制重排；
+       · 网络：300 张冗余请求，把本来就不快的局域网再挤一遍。
+     两者叠加，用户看到的就是「按下去没反应，然后忽然卡一下全出来」。
+
+     现在只做增量：已有节点一个不动，只在末尾补新来的那部分。
+     跨页排版的边界情况（一种日期被两页切开）交给「整段重画」兜底：
+     只有「上一批的最后一个日期在本批里又出现」这一种罕见情况才重画，
+     其余（绝大多数）场景都走增量 —— 代价从「整面墙」降到「新来的那 300 张」。 */
+
+  /** 增量记账：墙上最后一张是谁、当时的数据状态是什么 */
+  interface TileEntry { el: HTMLElement; d: Photo }
+  let TILE_LAST: TileEntry | null = null
+  let TILES_KEY = ''
+  let TILES_N = 0
+  let TILES_VIEW = ''
+  let TILES_SIZE = ''
+
+  function tileKey(): string {
+    return WALL.sort + '|' + WALL.dir + '|' + JSON.stringify(WALL.filters)
+  }
+
+  function dateKeyOf(p: Photo | undefined): string {
+    const ts = (p ? photoTime(p) : 0) || Date.now()
+    return WALL.view === 'day' ? dayLabel(ts) : WALL.view === 'month' ? monthLabel(ts) : yearLabel(ts)
+  }
+
+  /** 全文重画之后登记一次：记下墙上最后一张格子，供下一次增量定位锚点。
+      只读一次 DOM（一个 querySelectorAll），不改结构。 */
+  function syncTilesFromDom() {
+    const host = document.getElementById('tv-ph-grid')
+    TILE_LAST = null
+    if (host) {
+      const btns = host.querySelectorAll<HTMLElement>('.f[data-act="photo"]')
+      const el = btns[btns.length - 1]
+      const idx = el ? Number(el.getAttribute('data-idx')) : -1
+      if (el && isFinite(idx) && idx >= 0 && idx < WALL.list.length) {
+        TILE_LAST = { el, d: WALL.list[idx] }
+      }
+    }
+    TILES_KEY = tileKey()
+    TILES_N = WALL.list.length
+    TILES_VIEW = WALL.view
+    TILES_SIZE = WALL.size
+  }
+
+  /** 把新追加的第 from..to-1 张接到墙上，已有格子原样保留。
+   *  返回 false = 这次没法安全增量，调用方回退到全文重画。 */
+  function appendMoreTiles(from: number, to: number): boolean {
+    const host = document.getElementById('tv-ph-grid')
+    if (!host || !TILE_LAST) return false
+    const list = WALL.list
+    if (from <= 0 || to <= from || to > list.length || from !== TILES_N) return false
+    if (TILES_KEY !== tileKey() || TILES_VIEW !== WALL.view || TILES_SIZE !== WALL.size) return false
+    if (!host.contains(TILE_LAST.el)) return false
+    if (Number(TILE_LAST.el.getAttribute('data-idx')) !== from - 1) return false
+
+    const per = gridPer()
+    const cls = gridCls()
+    const ordered = timeOrdered()
+
+    /* 跨页日期连续性：上一批最后一张的日期，如果在本批里又出现了，
+       说明那一天的网格被切成了两半，接着排会和「全文重画」的结果不一致
+       （多出来的那张本该回填到上一行）。这种边界情况直接交给调用方重画，宁可慢一次。 */
+    if (ordered) {
+      const prevKey = dateKeyOf(list[from - 1])
+      for (let j = from; j < to; j++) {
+        if (dateKeyOf(list[j]) === prevKey) return false
+      }
+    }
+
+    // 本批里每个日期各有多少张（日期条上的「N 张」要写对）
+    const dateCount = new Map<string, number>()
+    if (ordered) {
+      for (let j = from; j < to; j++) {
+        const k = dateKeyOf(list[j])
+        dateCount.set(k, (dateCount.get(k) || 0) + 1)
+      }
+    }
+
+    let html = ''
+    let rowOpen = false
+    let inRow = 0
+    let curDate = ''
+    const closeRow = () => { if (rowOpen) { html += '</div>'; rowOpen = false } }
+
+    for (let j = from; j < to; j++) {
+      const p = list[j]
+      if (!p) return false
+      if (ordered) {
+        const key = dateKeyOf(p)
+        if (key !== curDate || !rowOpen) {
+          if (key !== curDate) {
+            closeRow()
+            inRow = 0
+            html += `<div class="daybar" data-day="${esc(key)}"><b>${esc(key)}</b>` +
+              `<em>${dateCount.get(key) || 0} 张</em><span class="dplace"></span></div>`
+            curDate = key
+          }
+        }
+      }
+      if (!rowOpen) { html += '<div class="frow gridrow">'; rowOpen = true; inRow = 0 }
+      html += photoBtn(p, j, cls, `照片 ${j + 1}`)
+      inRow++
+      if (inRow >= per) closeRow()
+    }
+    closeRow()
+
+    /* 落位：新内容一定要排在「加载更多」那行之前，让那行原地让位。
+       上一行若没排满，这里**不**回填 —— 而是让这一批从新行起排。
+       视觉上会有一个小缺口，但结构正确、成本最低；
+       真正需要「严丝合缝」的场合（跨页同一天）已经在上面回退给全文重画了。 */
+    const more = host.querySelector<HTMLElement>('.frow.gridmore')
+    const tmp = document.createElement('div')
+    tmp.innerHTML = html
+    const frag = document.createDocumentFragment()
+    while (tmp.firstChild) frag.appendChild(tmp.firstChild)
+    if (more) host.insertBefore(frag, more)
+    else host.appendChild(frag)
+
+    // 更新记账：新的最后一张
+    const btns = host.querySelectorAll<HTMLElement>('.f[data-act="photo"]')
+    const last = btns[btns.length - 1]
+    const lastIdx = last ? Number(last.getAttribute('data-idx')) : -1
+    TILE_LAST = last && isFinite(lastIdx) && lastIdx >= 0 && lastIdx < list.length
+      ? { el: last, d: list[lastIdx] }
+      : null
+    TILES_N = list.length
+    TILES_KEY = tileKey()
+    TILES_VIEW = WALL.view
+    TILES_SIZE = WALL.size
+
+    // 新出现的日期条：把地点补上（只读已有 DOM，不发请求）
+    refreshDayPlaces('tv-ph-grid', list, WALL.view)
+    touchLayout()
+    return true
   }
 
   function photoGrid() {
@@ -2961,6 +3437,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       if (vals) {
         vals.setAttribute('data-row', ipGroupNow()?.label || '条件')
         vals.innerHTML = ipVals()
+        touchLayout()
       }
     }
     locate(el)
@@ -3092,6 +3569,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
         g.innerHTML = COLL.photos.length
           ? collGrid(COLL.photos)
           : '<div class="tv-nodata">没有符合条件的照片。放宽一些条件，或按「清除全部」。</div>'
+        touchLayout()
         refreshDayPlaces('tv-ad-grid', COLL.photos, 'day')
       }
     } else {
@@ -3102,7 +3580,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       WALL.dcap = 1200
       await loadWall()
       const g = document.getElementById('tv-ph-grid')
-      if (g) g.innerHTML = photoGrid()
+      if (g) { g.innerHTML = photoGrid(); touchLayout(); syncTilesFromDom() }
       // 换了一批照片，日期条上的地点要跟着补（否则勾了区县以后那一行全是空的）
       if (!WALL.metaDone) void enrichWallMeta()
       // 右上角三个数跟着条件重算（否则筛完还写着整库的 38263 张 / 38 座城市）
@@ -3203,7 +3681,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     let h = topbar('我的相册', `${DATA.albums.length} 个 · 从所有照片里挑选整理`, '点开看这个相册的全部照片')
     h += gridOf(DATA.albums.map(a => albumCard(a, true)), 5, '我的相册') ||
       '<div class="tv-nodata">还没有相册。在手机端或网页端新建相册、把照片放进去，这里就会出现。</div>'
-    host.innerHTML = h
+    setHtml(host, h)
   }
 
   /* ================= 具体人物 =================
@@ -3255,7 +3733,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       h += gridOf(PPL.groups.map(g => groupCard(g)), 4, '合影') ||
         '<div class="tv-nodata">还没有合影。同一张照片里出现两个人以上，这里就会自动归组。</div>'
     }
-    host.innerHTML = h
+    setHtml(host, h)
   }
 
   function groupCard(g: GroupCard) {
@@ -3485,6 +3963,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       const g = document.getElementById('tv-ad-grid')
       if (g) {
         g.innerHTML = collGrid(list) + collMoreRow()
+        touchLayout()
         refreshDayPlaces('tv-ad-grid', list, 'day')
       }
       void enrichCollMeta()
@@ -3764,7 +4243,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     } else {
       h += '<div id="tv-ad-grid">' + collGrid(COLL.photos) + collMoreRow() + '</div>'
     }
-    host.innerHTML = h
+    setHtml(host, h)
     refreshDayPlaces('tv-ad-grid', COLL.photos, 'day')
   }
 
@@ -3851,7 +4330,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     } else {
       h += gridOf(MEM.items.map(m => memCardRich(m)), 4, 'AI 记忆')
     }
-    host.innerHTML = h
+    setHtml(host, h)
   }
 
   /** 记忆卡：封面 + 右侧两张补充图（和网页版 MemoryCard 的三图结构一致）。
@@ -4218,7 +4697,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     /* 「查看全部」是统计页里的一层整页列表：不换屏、不动栈，
        只把这一屏的内容换成全部地点，返回键回到统计页原处。 */
     if (FP.all) {
-      host.innerHTML = fpAllView(FP.all)
+      setHtml(host, fpAllView(FP.all))
       return
     }
     const t = fpTotals()
@@ -4263,14 +4742,14 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     h += '</div>'
 
     if (FP.loading) {
-      host.innerHTML = h + '<div class="tv-nodata">正在整理足迹…</div>'
+      setHtml(host, h + '<div class="tv-nodata">正在整理足迹…</div>')
       return
     }
 
     if (FP.view === 'grid') h += fpGridView()
     else if (FP.view === 'timeline') h += fpTimeline()
     else h += fpStatsView()
-    host.innerHTML = h
+    setHtml(host, h)
     // 日历背景：当月照片虚化。直接改 DOM 样式，不重画整屏（否则焦点会丢）
     if (FP.view === 'stats') void enrichCalBg()
   }
@@ -5005,7 +5484,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     }
 
     h += `<div class="sresults" id="tv-sr-body">${searchBody()}</div>`
-    host.innerHTML = h
+    setHtml(host, h)
   }
 
   function searchBody() {
@@ -5126,7 +5605,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     const host = S.viewer
     if (!host) return
     const p = VIEW.list[VIEW.idx]
-    if (!p) { host.innerHTML = '<div class="tv-nodata">没有照片</div>'; return }
+    if (!p) { setHtml(host, '<div class="tv-nodata">没有照片</div>'); return }
     const t = photoTime(p)
     const secs = Math.round(VIEW.interval / 1000)
     const mi = (p as any)?.metadata_info || {}
@@ -5202,7 +5681,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
         imgHtml(thumb(VIEW.list[id].id)) + '</button>'
     }
     h += '</div></div>'
-    host.innerHTML = h
+    setHtml(host, h)
 
     // 实况照片：autoplay 属性在个别电视浏览器上不生效，这里再补一次 play()。
     // 静音 + 没有声音，不需要用户手势；真播不出来也不弹提示（封面照照样能看）。
@@ -5426,6 +5905,8 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   /* ================= 激活 ================= */
   function locate(el: HTMLElement) {
     ensure()
+    const at = groupIndex ? groupIndex.get(el) : null
+    if (at) { gi = at.g; ci = at.c; paint(); savePos(); return }
     for (let i = 0; i < groups.length; i++) {
       const j = groups[i].indexOf(el)
       if (j >= 0) { gi = i; ci = j; paint(); savePos(); return }
@@ -5733,7 +6214,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
         if (c !== el && ck) ck.remove()
       })
       const grid = q('#tv-ph-grid')
-      if (grid) grid.innerHTML = photoGrid()
+      if (grid) { grid.innerHTML = photoGrid(); touchLayout(); syncTilesFromDom() }
       refreshDayPlaces('tv-ph-grid', WALL.list, WALL.view)
       ensure()
       paint()
@@ -5751,7 +6232,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
         if (c !== el && ck) ck.remove()
       })
       const grid = q('#tv-ph-grid')
-      if (grid) grid.innerHTML = photoGrid()
+      if (grid) { grid.innerHTML = photoGrid(); touchLayout(); syncTilesFromDom() }
       refreshDayPlaces('tv-ph-grid', WALL.list, WALL.view)
       ensure()
       paint()
@@ -5851,7 +6332,8 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       } else if (total && FILT.mode === 'filter') {
         const bar = panelEl()?.querySelector('.ipbar')
         const done = bar?.querySelector('[data-act="ipdone"]')
-        done?.insertAdjacentHTML('beforebegin', '<button class="ipbtn f" data-act="ipclear" data-label="清除全部">清除 ' + total + '</button>')
+        // 这里会凭空多出一颗可聚焦的 .f（清除全部），焦点结构变了
+        if (done) { done.insertAdjacentHTML('beforebegin', '<button class="ipbtn f" data-act="ipclear" data-label="清除全部">清除 ' + total + '</button>'); touchLayout() }
       }
       ipSchedule()
       // 年 / 月 / 日 是级联的：选了年份才会冒出「月份」，选了年月才会冒出「日期」。
@@ -5913,8 +6395,8 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       const act = curScreen()?.querySelector<HTMLElement>('.vacts .vact')
       if (act) {
         ensure()
-        const i = groups.findIndex(g => g.indexOf(act) >= 0)
-        if (i >= 0) { gi = i; ci = groups[i].indexOf(act); paint(); savePos() }
+        const at = groupIndex ? groupIndex.get(act) : null
+        if (at) { gi = at.g; ci = at.c; paint(); savePos() }
       }
       say('菜单 · 焦点在右侧操作栏', 1500)
       return
@@ -6023,9 +6505,13 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     const scr = el.closest('.screen') as HTMLElement | null
     if (scr && !scr.classList.contains('active')) return
     ensure()
-    for (let i = 0; i < groups.length; i++) {
-      const j = groups[i].indexOf(el)
-      if (j >= 0) { gi = i; ci = j; break }
+    const at = groupIndex ? groupIndex.get(el) : null
+    if (at) { gi = at.g; ci = at.c }
+    else {
+      for (let i = 0; i < groups.length; i++) {
+        const j = groups[i].indexOf(el)
+        if (j >= 0) { gi = i; ci = j; break }
+      }
     }
     paint()
     POS[curName()] = { g: gi, c: ci }
@@ -6035,6 +6521,8 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
   function onFocusIn(e: Event) {
     const el = e.target as HTMLElement
     if (!el || !el.classList || !el.classList.contains('f')) return
+    const at = groupIndex ? groupIndex.get(el) : null
+    if (at) { gi = at.g; ci = at.c; focusEl = el; paint(); return }
     for (let i = 0; i < groups.length; i++) {
       const j = groups[i].indexOf(el)
       if (j >= 0) { gi = i; ci = j; focusEl = el; paint(); return }
@@ -6087,6 +6575,14 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
     const { W, H } = viewSize()
     const s = Math.min(W / 1280, H / 720) * (1 - TV_SAFE)
     SCALE = s || 1
+    /* 把缩放比交给 CSS，让缩略图能按「屏幕真实像素」挑档位。
+       背景：整个界面是先按 1280×720 排好、再统一 transform: scale(s) 放大。
+       4K 电视上 s ≈ 2.88，格子 CSS 176px 在屏上实际占约 500 像素 ——
+       服务端 small 缩略图长边只有 250px，等于被拉了两倍多，糊；
+       但若一律换成 1440px 的 medium，300 格又要 1.8GB，卡死。
+       所以档位必须跟着 s 走（见 tileSize()），这里只负责把 s 告诉 CSS/JS。 */
+    const app = document.querySelector('.tv-app') as HTMLElement | null
+    if (app) app.style.setProperty('--tv-scale', String(s || 1))
     // 手写居中：Android WebView 上 place-items + transform-origin:center 会算偏
     const x = Math.round((W - 1280 * s) / 2)
     const y = Math.round((H - 720 * s) / 2)
@@ -6141,6 +6637,7 @@ export function createTvEngine(root: HTMLElement, deps: TvEngineDeps): TvEngine 
       window.removeEventListener('resize', refit)
       if (vvAny && vvAny.removeEventListener) vvAny.removeEventListener('resize', fit)
       for (const t of fitTimers) window.clearTimeout(t)
+      if (scrollJob) window.clearTimeout(scrollJob)
       clearTimeout(sayTimer)
       clearTimeout(exitTimer)
       clearTimeout(dockTimer)

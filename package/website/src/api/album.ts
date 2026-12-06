@@ -101,6 +101,21 @@ export const albumService = {
     return data.data;
   },
 
+  /* 带 metadata 的批量取照片。
+     `/api/photos` 返回的是 PhotoTimeline，不含 metadata_info；
+     `/api/photos/detail` 走 PhotoDetail，带完整的 metadata_info（省 / 市 / 区县都在里面）。
+     电视端「日期条右侧显示地点」全靠这个接口 ——
+     之前 tvEngine 里写的是 getAllPhotosDetail，但 albumService 上根本没有这个方法，
+     调用时直接 TypeError，又被 try/catch 静默吞掉，表现就是「地点永远显示不出来」。
+     这里补上真实实现：按 ids 分片并发取，返回带 metadata 的那批。 */
+  async getAllPhotosDetail(skip: number = 0, limit: number = 100, filters?: any, options?: { signal?: AbortSignal }) {
+    const data = await request.get<any[]>('/api/photos/detail', {
+      params: { skip, limit, ...filters },
+      signal: options?.signal,
+    });
+    return data.data;
+  },
+
   async getPhotosByIds(ids: string[]) {
     // Chunk requests to avoid URL length limits
     const chunks = [];

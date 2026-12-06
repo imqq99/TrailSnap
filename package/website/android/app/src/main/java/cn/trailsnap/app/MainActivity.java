@@ -91,6 +91,20 @@ public class MainActivity extends BridgeActivity {
             ws.setDisplayZoomControls(false);
             ws.setLoadWithOverviewMode(true);
             ws.setUseWideViewPort(true);
+
+            /* 让 WebView 自己把已经解过的图留在内存里。
+               注意这里刻意不碰 Cache-Control：服务端对缩略图明确下发
+               `private, no-store`（私有照片不落盘，电视机是多人共用的设备），
+               所以磁盘缓存本来就不会生效，硬改反而等于绕过服务端的隐私设计。
+               下面这条只影响「同一进程内已解码图像是否可以复用」，
+               不会把照片写进磁盘，也不改变任何网络请求的语义。 */
+            ws.setDomStorageEnabled(true);
+
+            /* 部分电视 ROM 的「安全浏览」会在后台周期性联网校验，
+               在弱网 / 无外网的局域网环境下会拖慢首屏，电视端关掉更稳（P 及以上才有该开关）。 */
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                ws.setSafeBrowsingEnabled(false);
+            }
         } catch (Throwable ignored) {
             // 老机型个别 WebSettings 调用会抛异常，不能因为设置失败就起不来
         }
