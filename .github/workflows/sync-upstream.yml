@@ -27,16 +27,16 @@ jobs:
       - name: 合并上游并推送
         run: |
           git remote add upstream https://github.com/LC044/TrailSnap.git
-          git fetch upstream
+          git fetch upstream --no-tags
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout master
-          # 用 rebase 把本同步文件产生的本地提交接到上游之后
-          if git rebase upstream/master; then
+          # 用 merge 保留本工作流文件，同时合入上游提交，push 为快进
+          if git merge upstream/master --no-edit; then
             git push origin master
             echo "同步完成"
           else
-            git rebase --abort
+            git merge --abort
             echo "存在冲突，已跳过。请手动处理 Fork 与上游的差异"
             exit 1
           fi
