@@ -1,6 +1,5 @@
 name: 自动同步上游代码
 
-# 每周日北京时间 23:17 同步一次（UTC 15:17，避开整点高负载）
 on:
   schedule:
     - cron: '17 15 * * 0'
@@ -31,12 +30,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout master
-          # 用 merge 保留本工作流文件，同时合入上游提交，push 为快进
-          if git merge upstream/master --no-edit; then
+          BASE=$(git rev-parse HEAD)
+          if git merge --no-ff --no-commit upstream/master; then
+            git rm -r --cached -q .github/workflows 2>/dev/null || true
+            rm -rf .github/workflows
+            git checkout "$BASE" -- .github/workflows
+            git add -A
+            git commit -m "chore: sync upstream"
             git push origin master
             echo "同步完成"
           else
             git merge --abort
-            echo "存在冲突，已跳过。请手动处理 Fork 与上游的差异"
+            echo "存在冲突，已跳过"
             exit 1
           fi
