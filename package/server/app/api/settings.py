@@ -26,7 +26,7 @@ from app.service.storage import delete_thumbnails, update_storage_root_cache, _g
 from app.service.indexer import rebuild_index as service_rebuild_index, status as index_status
 from app.db.models.index_log import IndexLog
 from app.service.task_manager import TaskManager
-from app.service import gallery_service
+from app.service import gallery_service, map_providers
 from app.db.session import SessionLocal
 from app.core.paths import RG_DATA_DIR, COUNTRIES_JSON_FILE
 
@@ -42,6 +42,7 @@ _embedding_switch_lock = threading.Lock()
 
 class MapKeyTestRequest(BaseModel):
     api_key: str
+    provider: str = "tianditu"
 
 
 class ScanAllDirectoriesRequest(BaseModel):
@@ -74,16 +75,45 @@ def get_map_runtime(
 ):
     """Issue a scoped token for loading map resources without exposing the map key."""
     config = config_manager.get_user_config(current_user.id, db)
-    keys = [key.strip() for key in config.map.api_keys if key.strip()]
-    if config.map.provider != "tianditu":
+    provider = map_providers.normalize_provider(config.map.provider)
+    if provider not in map_providers.SUPPORTED_PROVIDERS:
         raise HTTPException(status_code=400, detail="暂不支持该地图提供商")
-    if not keys:
+    if map_providers.provider_requires_key(provider) and not map_providers.provider_keys(config.map, provider):
         raise HTTPException(status_code=400, detail="Map API Key is missing")
     token = security.create_access_token(
         {"sub": str(current_user.id), "scope": "map_proxy"},
         expires_delta=timedelta(hours=12),
     )
-    return BaseResponse.success(data={"provider": config.map.provider, "access_token": token})
+    data = {"provider": provider, "access_token": token}
+    if provider == "maptiler":
+        # Display options only; the key itself never leaves the server.
+        data["mode"] = map_providers.maptiler_mode(config.map)
+        data["map_id"] = map_providers.maptiler_map_id(config.map)
+    return BaseResponse.success(data=data)
+
+
+def _test_maptiler_key(key: str) -> BaseResponse:
+    try:
+        response = requests.get(
+            "https://api.maptiler.com/geocoding/116.397,39.908.json",
+            params={"key": key, "limit": 1},
+            headers={"User-Agent": map_providers.PROXY_USER_AGENT},
+            timeout=10,
+        )
+        if response.status_code in (401, 403):
+            return BaseResponse.success(data={"valid": False, "reason": "MapTiler Key 无效或无权访问"})
+        data = response.json()
+        if response.ok and isinstance(data.get("features"), list):
+            return BaseResponse.success(data={"valid": True})
+        reason = data.get("message") if isinstance(data, dict) else None
+        return BaseResponse.success(data={
+            "valid": False,
+            "reason": reason or f"MapTiler 返回 HTTP {response.status_code}",
+        })
+    except requests.RequestException:
+        return BaseResponse.success(data={"valid": False, "reason": "服务端无法访问 MapTiler，请检查网络"})
+    except ValueError:
+        return BaseResponse.success(data={"valid": False, "reason": "MapTiler 返回了无效响应"})
 
 
 @router.post('/map/test-key', response_model=BaseResponse)
@@ -91,10 +121,15 @@ def test_map_key(
     req: MapKeyTestRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Test a draft Tianditu key from the Server so browser origin rules do not apply."""
+    """Test a draft map key from the Server so browser origin rules do not apply."""
     key = req.api_key.strip()
     if not key:
         raise HTTPException(status_code=400, detail="请先输入 API Key")
+    provider = map_providers.normalize_provider(req.provider)
+    if provider == "maptiler":
+        return _test_maptiler_key(key)
+    if provider != "tianditu":
+        raise HTTPException(status_code=400, detail="该地图服务不需要 API Key")
     try:
         response = requests.get(
             "https://api.tianditu.gov.cn/geocoder",
@@ -975,12 +1010,23 @@ def import_settings(
         
     return {"status": "success", "config": new_config.model_dump()}
 
+_COUNTRIES_CACHE: tuple[float, list] | None = None
+
+
 @router.get('/map/countries')
 def get_map_countries():
+    global _COUNTRIES_CACHE
     if not os.path.exists(COUNTRIES_JSON_FILE):
         return []
-    with open(COUNTRIES_JSON_FILE, 'r') as f:
+    try:
+        mtime = os.path.getmtime(COUNTRIES_JSON_FILE)
+    except OSError:
+        return []
+    if _COUNTRIES_CACHE is not None and _COUNTRIES_CACHE[0] == mtime:
+        return _COUNTRIES_CACHE[1]
+    with open(COUNTRIES_JSON_FILE, 'r', encoding='utf-8') as f:
         countries = json.load(f)
+    _COUNTRIES_CACHE = (mtime, countries)
     return countries
 
 @router.get('/map/downloaded')
@@ -988,18 +1034,13 @@ def get_downloaded_countries():
     if not os.path.exists(RG_DATA_DIR):
         return []
     files = os.listdir(RG_DATA_DIR)
+    country_map = {c['code']: c['name'] for c in get_map_countries() if isinstance(c, dict) and 'code' in c}
     # Filter for .csv files and map to country codes if possible
     downloaded = []
     for f in files:
         if f.endswith('.csv'):
             code = f[:-4]
-            # Try to find name
-            name = code
-            for c in get_map_countries():
-                if c['code'] == code:
-                    name = c['name']
-                    break
-            downloaded.append({"code": code, "name": name, "filename": f})
+            downloaded.append({"code": code, "name": country_map.get(code, code), "filename": f})
     return downloaded
 
 @router.post('/map/download')

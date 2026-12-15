@@ -56,22 +56,23 @@ def _validate_cover(db: Session, owner_id: UUID, cover_id: UUID | None, start: d
 
 
 def _cover(db: Session, row: LifeChapter) -> str | None:
-    if row.cover_photo_id and _photo_query(db, row.owner_id, row.start_date, row.end_date).filter(Photo.id == row.cover_photo_id).first():
+    base = _photo_query(db, row.owner_id, row.start_date, row.end_date)
+    if row.cover_photo_id and base.filter(Photo.id == row.cover_photo_id).with_entities(Photo.id).first():
         return str(row.cover_photo_id)
-    candidates = _photo_query(db, row.owner_id, row.start_date, row.end_date).filter(
+    candidates = base.filter(
         or_(Photo.image_type.is_(None), Photo.image_type != ImageType.SCREENSHOT)
     )
     camera = candidates.filter(Photo.image_type == ImageType.CAMERA)
-    if camera.first():
+    if camera.with_entities(Photo.id).first():
         candidates = camera
     midpoint = row.start_date + ((row.end_date or date.today()) - row.start_date) / 2
-    photo = candidates.filter(Photo.photo_time >= datetime.combine(midpoint, time.min)).order_by(
+    hit = candidates.filter(Photo.photo_time >= datetime.combine(midpoint, time.min)).with_entities(Photo.id).order_by(
         Photo.photo_time.asc(), Photo.id.asc()).first()
-    if not photo:
-        photo = candidates.order_by(Photo.photo_time.desc(), Photo.id.desc()).first()
-    if not photo:
-        photo = _photo_query(db, row.owner_id, row.start_date, row.end_date).order_by(Photo.photo_time.asc()).first()
-    return str(photo.id) if photo else None
+    if not hit:
+        hit = candidates.with_entities(Photo.id).order_by(Photo.photo_time.desc(), Photo.id.desc()).first()
+    if not hit:
+        hit = base.with_entities(Photo.id).order_by(Photo.photo_time.asc()).first()
+    return str(hit[0]) if hit else None
 
 
 def serialize(db: Session, row: LifeChapter, *, count: bool = True) -> dict:
@@ -256,35 +257,67 @@ def preview(db: Session, owner_id: UUID, start: date, end: date | None,
     if end and end < start:
         raise HTTPException(400, "结束日期不能早于开始日期")
     new_query = _photo_query(db, owner_id, start, end)
-    photo_count = new_query.count()
-    # Spread suggestions across the range instead of showing only the first burst of photos.
-    sample_query = new_query.filter(Photo.image_type == ImageType.CAMERA)
-    sample_count = sample_query.count()
-    if not sample_count:
-        sample_query = new_query.filter(or_(Photo.image_type.is_(None), Photo.image_type != ImageType.SCREENSHOT))
+    if isinstance(db, Session):
+        # Single chronological pass replaces 11 separate COUNT/OFFSET/GROUP BY scans.
+        rows = (
+            new_query.with_entities(Photo.id, Photo.photo_time, Photo.image_type)
+            .order_by(Photo.photo_time.asc(), Photo.id.asc())
+            .all()
+        )
+        photo_count = len(rows)
+        camera_ids = [pid for pid, _pt, it in rows if it == ImageType.CAMERA]
+        if camera_ids:
+            pool_ids = camera_ids
+        else:
+            non_ss_ids = [pid for pid, _pt, it in rows if it is None or it != ImageType.SCREENSHOT]
+            pool_ids = non_ss_ids if non_ss_ids else [pid for pid, _pt, _it in rows]
+        sample_count = len(pool_ids)
+        offsets = sorted({round((sample_count - 1) * index / 7) for index in range(min(8, sample_count))})
+        preview_ids = [str(pool_ids[offset]) for offset in offsets]
+
+        ym_counts: dict[tuple[int, int], int] = {}
+        for _pid, pt, _it in rows:
+            if pt is not None:
+                key = (pt.year, pt.month)
+                ym_counts[key] = ym_counts.get(key, 0) + 1
+        month_counts = [
+            {"month": f"{yr:04d}-{mo:02d}", "count": cnt}
+            for (yr, mo), cnt in sorted(ym_counts.items())
+        ]
+        result = {
+            "photo_count": photo_count,
+            "preview_photo_ids": preview_ids,
+            "month_counts": month_counts,
+        }
+    else:
+        photo_count = new_query.count()
+        sample_query = new_query.filter(Photo.image_type == ImageType.CAMERA)
         sample_count = sample_query.count()
-    if not sample_count:
-        sample_query, sample_count = new_query, photo_count
-    offsets = sorted({round((sample_count - 1) * index / 7) for index in range(min(8, sample_count))})
-    samples = [sample_query.with_entities(Photo.id).order_by(Photo.photo_time.asc(), Photo.id.asc())
-               .offset(offset).first() for offset in offsets]
-    month_rows = new_query.with_entities(
-        func.extract('year', Photo.photo_time).label('year'),
-        func.extract('month', Photo.photo_time).label('month'),
-        func.count(Photo.id),
-    ).group_by('year', 'month').order_by('year', 'month').all()
-    result = {"photo_count": photo_count,
-              "preview_photo_ids": [str(sample[0]) for sample in samples if sample],
-              "month_counts": [{"month": f"{int(year):04d}-{int(month):02d}", "count": count}
-                               for year, month, count in month_rows]}
+        if not sample_count:
+            sample_query = new_query.filter(or_(Photo.image_type.is_(None), Photo.image_type != ImageType.SCREENSHOT))
+            sample_count = sample_query.count()
+        if not sample_count:
+            sample_query, sample_count = new_query, photo_count
+        offsets = sorted({round((sample_count - 1) * index / 7) for index in range(min(8, sample_count))})
+        samples = [sample_query.with_entities(Photo.id).order_by(Photo.photo_time.asc(), Photo.id.asc())
+                   .offset(offset).first() for offset in offsets]
+        month_rows = new_query.with_entities(
+            func.extract('year', Photo.photo_time).label('year'),
+            func.extract('month', Photo.photo_time).label('month'),
+            func.count(Photo.id),
+        ).group_by('year', 'month').order_by('year', 'month').all()
+        result = {"photo_count": photo_count,
+                  "preview_photo_ids": [str(sample[0]) for sample in samples if sample],
+                  "month_counts": [{"month": f"{int(year):04d}-{int(month):02d}", "count": count}
+                                   for year, month, count in month_rows]}
     if chapter_id:
         row = _owned(db, owner_id, chapter_id, manage=True)
         old = _photo_query(db, owner_id, row.start_date, row.end_date)
-        result["previous_photo_count"] = old.count()
+        result["previous_photo_count"] = old.with_entities(func.count(Photo.id)).scalar() or 0 if isinstance(db, Session) else old.count()
         old_ids = old.with_entities(Photo.id).subquery()
         new_ids = new_query.with_entities(Photo.id).subquery()
-        result["added_photo_count"] = new_query.filter(~Photo.id.in_(db.query(old_ids.c.id))).count()
-        result["removed_photo_count"] = old.filter(~Photo.id.in_(db.query(new_ids.c.id))).count()
+        result["added_photo_count"] = new_query.filter(~Photo.id.in_(db.query(old_ids.c.id))).with_entities(func.count(Photo.id)).scalar() or 0
+        result["removed_photo_count"] = old.filter(~Photo.id.in_(db.query(new_ids.c.id))).with_entities(func.count(Photo.id)).scalar() or 0
         result["version"] = row.version
     return result
 
@@ -294,9 +327,10 @@ def cover_options(db: Session, owner_id: UUID, start: date, end: date | None,
     if end and end < start:
         raise HTTPException(400, "结束日期不能早于开始日期")
     query = _photo_query(db, owner_id, start, end)
+    total = int(query.with_entities(func.count(Photo.id)).scalar() or 0) if isinstance(db, Session) else query.count()
     rows = query.order_by(Photo.photo_time.desc(), Photo.id.desc()).offset(skip).limit(limit).all()
     return {"items": [{"id": str(photo.id), "photo_time": photo.photo_time.isoformat()}
-                      for photo in rows], "total": query.count()}
+                      for photo in rows], "total": total}
 
 
 def _write(db: Session, row: LifeChapter, values: dict, version: int):
@@ -438,16 +472,36 @@ def year_links(db: Session, owner_id: UUID, years: list[int]) -> dict[str, list[
         LifeChapter.status == "confirmed", LifeChapter.is_hidden.is_(False),
         LifeChapter.start_date <= date(max(years), 12, 31),
     ).all()
+    if not rows:
+        return {str(year): [] for year in years}
+    # Fast interior-year lookup: fetch distinct years that actually contain at least one visible photo once,
+    # running exact boundary-range checks only on a chapter's start/end partial years.
+    from sqlalchemy import extract as sa_extract, func as sa_func
+    min_y, max_y = min(years), max(years)
+    active_years = {
+        int(y)
+        for (y,) in (
+            _photo_query(db, owner_id, date(min_y, 1, 1), date(max_y, 12, 31))
+            .with_entities(sa_func.distinct(sa_extract("year", Photo.photo_time)))
+            .all()
+        )
+        if y is not None
+    }
     result = {}
     for year in years:
         result[str(year)] = []
+        if year not in active_years:
+            continue
         for row in rows:
-            if (row.start_date.year <= year and (row.end_date is None or row.end_date.year >= year)
-                    and _photo_query(db, owner_id, row.start_date, row.end_date).filter(
-                        Photo.photo_time >= datetime(year, 1, 1),
-                        Photo.photo_time < datetime(year + 1, 1, 1),
-                    ).with_entities(Photo.id).first()):
-                result[str(year)].append({"id": str(row.id), "title": row.title})
+            if row.start_date.year <= year and (row.end_date is None or row.end_date.year >= year):
+                is_full_interior = row.start_date <= date(year, 1, 1) and (
+                    row.end_date is None or row.end_date >= date(year, 12, 31)
+                )
+                if is_full_interior or _photo_query(db, owner_id, row.start_date, row.end_date).filter(
+                    Photo.photo_time >= datetime(year, 1, 1),
+                    Photo.photo_time < datetime(year + 1, 1, 1),
+                ).with_entities(Photo.id).first():
+                    result[str(year)].append({"id": str(row.id), "title": row.title})
     return result
 
 

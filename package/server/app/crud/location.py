@@ -8,7 +8,7 @@ from app.db.models.photo import FileType, Photo
 from app.db.models.photo_metadata import PhotoMetadata
 from app.db.models.image_vector import ImageVector
 from app.db.models.scene import Scene
-from app.db.sql import as_date_string, date_only, location_summary
+from app.db.sql import as_date_string, date_only, hour_bucket, location_summary, year_range_condition
 
 
 TIME_COMPARE_RADIUS_M = 200
@@ -58,7 +58,7 @@ def _nearby_time_compare_rows(
         PhotoMetadata.longitude.between(center_lng - lng_delta, center_lng + lng_delta),
     )
     if year is not None:
-        query = query.filter(extract('year', Photo.photo_time) == year)
+        query = query.filter(year_range_condition(Photo.photo_time, [year]))
     if visit_date is not None:
         query = query.filter(func.date(Photo.photo_time) == visit_date.isoformat())
 
@@ -75,17 +75,37 @@ def _nearby_time_compare_rows(
     ]
 
 
+class _UnitVector:
+    """Wrapper marking a pre-normalized float32 unit vector to skip redundant norm work."""
+    __slots__ = ("vec",)
+    def __init__(self, vec):
+        self.vec = vec
+
+
+def _to_unit_vector(raw, np):
+    if raw is None:
+        return None
+    if isinstance(raw, _UnitVector):
+        return raw
+    arr = np.asarray(raw, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if not np.isfinite(norm) or norm == 0.0:
+        return None
+    return _UnitVector(arr / np.float32(norm))
+
+
 def _cosine_similarity(left, right):
     if left is None or right is None:
         return None
     import numpy as np
 
-    left = np.asarray(left, dtype=float)
-    right = np.asarray(right, dtype=float)
-    denominator = np.linalg.norm(left) * np.linalg.norm(right)
-    if denominator == 0:
+    if isinstance(left, _UnitVector) and isinstance(right, _UnitVector):
+        return max(0.0, min(1.0, float(np.dot(left.vec, right.vec))))
+    u_left = _to_unit_vector(left, np)
+    u_right = _to_unit_vector(right, np)
+    if u_left is None or u_right is None:
         return None
-    return max(0.0, min(1.0, float(np.dot(left, right) / denominator)))
+    return max(0.0, min(1.0, float(np.dot(u_left.vec, u_right.vec))))
 
 
 def _photo_orientation(photo):
@@ -144,9 +164,18 @@ def _comparison_score(
 def _embedding_map(db: Session, photo_ids):
     if not photo_ids:
         return {}
-    return dict(db.query(ImageVector.photo_id, ImageVector.embedding).filter(
-        ImageVector.photo_id.in_(photo_ids)
-    ).all())
+    import numpy as np
+    from app.db.sql import in_uuid_values
+
+    rows = db.query(ImageVector.photo_id, ImageVector.embedding).filter(
+        in_uuid_values(db, ImageVector.photo_id, list(photo_ids))
+    ).all()
+    out = {}
+    for pid, emb in rows:
+        u = _to_unit_vector(emb, np)
+        if u is not None:
+            out[pid] = u
+    return out
 
 
 def _rank_rows_for_reference(db: Session, rows, reference_row, distance_limit_m=TIME_COMPARE_RADIUS_M):
@@ -462,7 +491,9 @@ def get_location_years(db: Session, owner_id: UUID):
 def get_locations(db: Session, owner_id: UUID, level: str = 'city', skip: int = 0, limit: int = 100, start_date: str = None, end_date: str = None):
     metadata = location_summary(db)
     is_scene = False
-    if level == 'city':
+    if level == 'country':
+        group_col = metadata.country
+    elif level == 'city':
         group_col = metadata.city
     elif level == 'province':
         group_col = metadata.province
@@ -550,12 +581,36 @@ def get_locations(db: Session, owner_id: UUID, level: str = 'city', skip: int = 
         cover_group.in_(group_keys),
     )
 
+    from sqlalchemy.orm import load_only
+
     ranked_covers = ranked_query.subquery()
-    covers = db.query(Photo, ranked_covers.c.location_key).join(
-        ranked_covers, Photo.id == ranked_covers.c.photo_id
-    ).filter(
-        ranked_covers.c.rank == 1
-    ).all()
+    covers = (
+        db.query(Photo, ranked_covers.c.location_key)
+        .options(
+            load_only(
+                Photo.id,
+                Photo.owner_id,
+                Photo.file_type,
+                Photo.size,
+                Photo.width,
+                Photo.height,
+                Photo.duration,
+                Photo.filename,
+                Photo.photo_time,
+                Photo.upload_time,
+                Photo.md5,
+                Photo.panorama_projection,
+                Photo.panorama_metadata,
+                Photo.panorama_override,
+                Photo.is_deleted,
+                Photo.is_hidden,
+                Photo.vault_id,
+            )
+        )
+        .join(ranked_covers, Photo.id == ranked_covers.c.photo_id)
+        .filter(ranked_covers.c.rank == 1)
+        .all()
+    )
 
     cover_map = {location_key: photo for photo, location_key in covers}
 
@@ -591,7 +646,9 @@ def get_location_photos(db: Session, owner_id: UUID, name: str, level: str = 'ci
         if level == 'scene':
             query = query.filter(db.query(Scene.id).filter(Scene.id == PhotoMetadata.scene_id, or_(Scene.owner_id == owner_id, Scene.owner_id.is_(None))).exists())
 
-    if level == 'city':
+    if level == 'country':
+        col = PhotoMetadata.country
+    elif level == 'city':
         col = PhotoMetadata.city
     elif level == 'province':
         col = PhotoMetadata.province
@@ -655,7 +712,10 @@ def get_timeline_nodes(db: Session, owner_id: UUID, level: str = 'city', skip: i
 
     date_expr = date_only(db, Photo.photo_time)
 
-    if level == 'province':
+    if level == 'country':
+        base_loc = func.nullif(metadata.country, '')
+        base_level = 'country'
+    elif level == 'province':
         base_loc = func.nullif(metadata.province, '')
         base_level = 'province'
     elif level == 'district':
@@ -687,6 +747,10 @@ def get_timeline_nodes(db: Session, owner_id: UUID, level: str = 'city', skip: i
         loc_name_expr = func.coalesce(
             func.nullif(Scene.name, ''),
             base_loc,
+            func.nullif(metadata.city, ''),
+            func.nullif(metadata.district, ''),
+            func.nullif(metadata.province, ''),
+            func.nullif(metadata.country, ''),
             '未知位置'
         )
         level_expr = case(
@@ -694,6 +758,8 @@ def get_timeline_nodes(db: Session, owner_id: UUID, level: str = 'city', skip: i
             (base_loc.isnot(None), base_level),
             else_=base_level
         )
+
+    hour_expr = hour_bucket(db, Photo.photo_time)
 
     query = db.query(
         date_expr.label('date'),
@@ -717,8 +783,8 @@ def get_timeline_nodes(db: Session, owner_id: UUID, level: str = 'city', skip: i
     if end_date:
         query = query.filter(Photo.photo_time <= f"{end_date} 23:59:59")
 
-    query = query.group_by(date_expr, loc_name_expr, level_expr) \
-                 .order_by(desc(func.max(Photo.photo_time)))
+    query = query.group_by(date_expr, hour_expr, loc_name_expr, level_expr) \
+                 .order_by(desc(func.max(Photo.photo_time)), desc(func.min(Photo.photo_time)))
 
     results = query.all()
     nodes = []
@@ -885,7 +951,9 @@ def get_trajectory_points(
 def get_location_distribution(db: Session, owner_id: UUID, level: str = 'city', start_date: str = None, end_date: str = None):
     metadata = location_summary(db)
     is_scene = False
-    if level == 'city':
+    if level == 'country':
+        group_col = metadata.country
+    elif level == 'city':
         group_col = metadata.city
     elif level == 'province':
         group_col = metadata.province

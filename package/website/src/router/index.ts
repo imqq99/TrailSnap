@@ -3,7 +3,17 @@ import { createRouter, createWebHistory, RouteRecordRaw } from 'vue-router';
 import { hasConfiguredServer, isNativeApp } from '@/config/server';
 import { installNavigationFeedback } from './navigationFeedback';
 import { installPageDirection } from '@/composables/usePageDirection';
-import { HomePage, PhotosPage, AlbumList, TicketPage } from './commonPages';
+import {
+  HomePage,
+  PhotosPage,
+  AlbumList,
+  TicketPage,
+  PeopleList,
+  LocationList,
+  MemoryList,
+  ChapterList,
+  RelationsPage,
+} from './commonPages';
 import { loginLocation, safeAuthRedirect } from './authRedirect';
 import { authService } from '@/api/auth';
 import { createDemoEntry } from '@/composables/demoEntry';
@@ -13,11 +23,9 @@ import { createDemoEntry } from '@/composables/demoEntry';
 const AlbumDetail = () => import('@/views/album/AlbumDetail.vue');
 const StatisticsPage = () => import('@/views/ticket/StatisticsPage.vue');
 const Settings = () => import('@/views/Settings.vue');
-const PeopleList = () => import('@/views/album/people/PeopleList.vue');
 const PeopleDetail = () => import('@/views/album/people/PeopleDetail.vue');
 const PersonTimeline = () => import('@/views/album/people/PersonTimeline.vue');
 const GroupAlbumDetail = () => import('@/views/album/people/GroupAlbumDetail.vue');
-const LocationList = () => import('@/views/album/location/LocationList.vue');
 const LocationDetail = () => import('@/views/album/location/LocationDetail.vue');
 const ClassificationList = () => import('@/views/album/intelligent-classification/ClassificationList.vue');
 const ClassificationGroupDetail = () => import('@/views/album/intelligent-classification/ClassificationGroupDetail.vue');
@@ -56,7 +64,7 @@ const routes: RouteRecordRaw[] = [
       { path: '', name: 'Home', component: HomePage, meta: { title: '首页', keepAlive: true, navGroup: 'home' } },
       { path: '/album', name: 'AlbumList', component: AlbumList, meta: { title: '智能相册', navGroup: 'albums' } },
       { path: '/album/:id', name: 'AlbumDetail', component: AlbumDetail, meta: { title: '相册详情', navGroup: 'albums' } },
-      { path: '/album/people', name: 'PeopleList', component: PeopleList, meta: { title: '人物相册', navGroup: 'albums', desktopAICapability: 'face' } },
+      { path: '/album/people', name: 'PeopleList', component: PeopleList, meta: { title: '人物相册', keepAlive: true, navGroup: 'albums', desktopAICapability: 'face' } },
       { path: '/album/people/group/:ids', name: 'GroupAlbumDetail', component: GroupAlbumDetail, meta: { title: '合影相册', navGroup: 'albums', desktopAICapability: 'face' } },
       { path: '/album/people/:id/timeline', name: 'PersonTimeline', component: PersonTimeline, meta: { title: '人物时光线', navGroup: 'albums', desktopAICapability: 'face' } },
       { path: '/album/people/:id', name: 'PeopleDetail', component: PeopleDetail, meta: { title: '人物详情', navGroup: 'albums', desktopAICapability: 'face' } },
@@ -67,12 +75,12 @@ const routes: RouteRecordRaw[] = [
       { path: '/album/classification/group/:group(.*)', name: 'ClassificationGroup', component: ClassificationGroupDetail, meta: { title: '分类分组', navGroup: 'albums', desktopAICapability: 'classification' } },
       { path: '/album/classification/:name', name: 'ClassificationDetail', component: ClassificationDetail, meta: { title: '分类详情', navGroup: 'albums', desktopAICapability: 'classification' } },
       { path: '/moon', name: 'MoonJournal', component: MoonJournal, meta: { title: '月迹', navGroup: 'albums' } },
-      { path: '/explore/relations', name: 'Relations', component: () => import('@/views/explore/RelationsPage.vue'), meta: { title: '关联探索', navGroup: 'memories' } },
-      { path: '/memories', name: 'MemoryList', component: () => import('@/views/memory/MemoryList.vue'), meta: { title: '记忆', navGroup: 'memories' } },
+      { path: '/explore/relations', name: 'Relations', component: RelationsPage, meta: { title: '关联探索', navGroup: 'memories' } },
+      { path: '/memories', name: 'MemoryList', component: MemoryList, meta: { title: '记忆', navGroup: 'memories' } },
       { path: '/daily-frame', name: 'DailyFrame', component: () => import('@/views/daily-frame/DailyFramePage.vue'), meta: { title: '一日一帧', navGroup: 'memories' } },
       { path: '/daily-frame/create', name: 'DailyFrameCreate', component: () => import('@/views/daily-frame/FilmCreatePage.vue'), meta: { title: '制作一日一帧影片', navGroup: 'memories' } },
       { path: '/daily-frame/works/:id', name: 'DailyFrameWork', component: () => import('@/views/daily-frame/WorkDetail.vue'), meta: { title: '一日一帧影片', navGroup: 'memories' } },
-      { path: '/chapters', name: 'ChapterList', component: () => import('@/views/chapter/ChapterList.vue'), meta: { title: '人生章节', navGroup: 'memories' } },
+      { path: '/chapters', name: 'ChapterList', component: ChapterList, meta: { title: '人生章节', navGroup: 'memories' } },
       { path: '/chapters/new', name: 'ChapterCreate', component: () => import('@/views/chapter/ChapterEditor.vue'), meta: { title: '新建章节', navGroup: 'memories' } },
       { path: '/chapters/:id/edit', name: 'ChapterEdit', component: () => import('@/views/chapter/ChapterEditor.vue'), meta: { title: '编辑章节', navGroup: 'memories' } },
       { path: '/chapters/:id', name: 'ChapterDetail', component: () => import('@/views/chapter/ChapterDetail.vue'), meta: { title: '章节日记本', navGroup: 'memories' } },
@@ -108,6 +116,14 @@ const routes: RouteRecordRaw[] = [
     name: 'Footprint',
     component: () => import('@/views/album/location/FootprintPage.vue'),
     meta: { layout: 'blank', title: '3D 足迹地图', navGroup: 'albums' },
+  },
+
+  {
+    path: '/life-odyssey',
+    name: 'LifeOdyssey',
+    component: () => import('@/views/album/location/LifeOdysseyView.vue'),
+    props: { standalone: true },
+    meta: { layout: 'blank', title: '人生行迹 · 累积动态足迹', navGroup: 'albums' },
   },
 
   {

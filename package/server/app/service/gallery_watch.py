@@ -7,9 +7,78 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
+from watchdog.observers import Observer as _WatchdogObserver
 from watchdog.observers.api import BaseObserver
 from watchdog.observers.polling import PollingObserver
+
+
+def _build_native_observer():
+    """Return a native observer that ignores pure LastAccessTime updates on Windows."""
+    if os.name != "nt":
+        return _WatchdogObserver
+    try:
+        import ctypes
+        from watchdog.observers import winapi
+        from watchdog.observers.api import DEFAULT_OBSERVER_TIMEOUT
+        from watchdog.observers.read_directory_changes import WindowsApiEmitter, WindowsApiObserver
+
+        required_attrs = (
+            "BUFFER_SIZE",
+            "DWORD",
+            "ERROR_OPERATION_ABORTED",
+            "FILE_NOTIFY_CHANGE_LAST_ACCESS",
+            "WATCHDOG_FILE_NOTIFY_FLAGS",
+            "ReadDirectoryChangesW",
+            "WinAPINativeEvent",
+            "_generate_observed_path_deleted_event",
+            "_is_observed_path_deleted",
+            "_parse_event_buffer",
+        )
+        for attr in required_attrs:
+            getattr(winapi, attr)
+
+        notify_flags = winapi.WATCHDOG_FILE_NOTIFY_FLAGS & ~winapi.FILE_NOTIFY_CHANGE_LAST_ACCESS
+
+        class WindowsGalleryEmitter(WindowsApiEmitter):
+            def _read_events(self):
+                if not self._whandle:
+                    return []
+                event_buffer = ctypes.create_string_buffer(winapi.BUFFER_SIZE)
+                nbytes = winapi.DWORD()
+                try:
+                    winapi.ReadDirectoryChangesW(
+                        self._whandle,
+                        ctypes.byref(event_buffer),
+                        len(event_buffer),
+                        self.watch.is_recursive,
+                        notify_flags,
+                        ctypes.byref(nbytes),
+                        None,
+                        None,
+                    )
+                except OSError as error:
+                    if getattr(error, "winerror", None) == winapi.ERROR_OPERATION_ABORTED:
+                        return []
+                    if winapi._is_observed_path_deleted(self._whandle, self.watch.path):
+                        buf, size = winapi._generate_observed_path_deleted_event()
+                        return [
+                            winapi.WinAPINativeEvent(action, src_path)
+                            for action, src_path in winapi._parse_event_buffer(buf, size)
+                        ]
+                    raise
+                events = winapi._parse_event_buffer(event_buffer.raw, int(nbytes.value))
+                return [winapi.WinAPINativeEvent(action, src_path) for action, src_path in events]
+
+        class WindowsGalleryObserver(WindowsApiObserver):
+            def __init__(self, *, timeout: float = DEFAULT_OBSERVER_TIMEOUT) -> None:
+                BaseObserver.__init__(self, WindowsGalleryEmitter, timeout=timeout)
+
+        return WindowsGalleryObserver
+    except Exception:
+        return _WatchdogObserver
+
+
+Observer = _build_native_observer()
 
 from app.core.system_config import system_config
 from app.db.models.photo import Photo
@@ -17,7 +86,8 @@ from app.db.models.user import User
 from app.db.session import SessionLocal
 from app.service.gallery_availability import (
     directory_identity, gallery_mounts, gallery_path_key, gallery_state_path,
-    load_gallery_state, mount_inventory, save_gallery_state, unavailable_mounts,
+    is_legacy_windows_drive_mount, load_gallery_state, mount_inventory,
+    save_gallery_state, unavailable_mounts,
 )
 from app.service.gallery_sync import contains, contains_key, external_roots
 from app.service.task_manager import TaskManager
@@ -137,7 +207,18 @@ class GalleryWatch:
                     # placeholder can be replaced once indexed files reappear.
                     old_parent = max((path for path in expected if contains_key(path, root_key)), key=len, default=None)
                     new_parent = max((path for path in current_mounts if contains_key(path, root_key)), key=len, default=None)
-                    reconnected = old_parent and old_parent == new_parent and previous["identity"][1] == identity[1]
+                    legacy_parent = (
+                        old_parent is not None
+                        and is_legacy_windows_drive_mount(
+                            old_parent, expected[old_parent], current_mounts.get(new_parent),
+                        )
+                    )
+                    reconnected = (
+                        old_parent
+                        and old_parent == new_parent
+                        and not legacy_parent
+                        and previous["identity"][1] == identity[1]
+                    )
                     if not reconnected and unverified == previous["unverified"]:
                         raise OSError("registered directory identity changed")
                 if unverified != previous["unverified"]:
@@ -155,9 +236,20 @@ class GalleryWatch:
                     unverified = sorted(unverified)
                     self.mark(self.root)
 
+            upgraded_legacy_mounts = (
+                {
+                    path: current_mounts[path]
+                    for path, exp_identity in expected.items()
+                    if is_legacy_windows_drive_mount(path, exp_identity, current_mounts.get(path))
+                }
+                if previous is not None and previous["identity"] == list(identity)
+                else {}
+            )
+            if upgraded_legacy_mounts:
+                self.mark(self.root)
             state = {
                 "identity": list(identity),
-                "mounts": {**current_mounts, **expected},
+                "mounts": {**current_mounts, **expected, **upgraded_legacy_mounts},
                 "unverified": unverified,
             }
             if state != previous:

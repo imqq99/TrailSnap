@@ -21,6 +21,10 @@ class JobScheduler:
     """APScheduler ``BackgroundScheduler`` 的薄包装，集中管理调度生命周期。"""
 
     def __init__(self):
+        for logger_name in ("apscheduler", "apscheduler.scheduler", "apscheduler.executors.default"):
+            aps_logger = logging.getLogger(logger_name)
+            if aps_logger.level == logging.NOTSET:
+                aps_logger.setLevel(logging.WARNING)
         self._scheduler = BackgroundScheduler(
             job_defaults={
                 "coalesce": True,         # 错过的触发合并成一次
@@ -85,6 +89,18 @@ class JobScheduler:
             return True
         except Exception as e:
             logger.error("JobScheduler: failed to register job '%s': %s", name, e)
+            return False
+
+    def remove_job(self, name: str) -> bool:
+        """Remove a registered job if present."""
+        if self._scheduler.get_job(name) is None:
+            return False
+        try:
+            self._scheduler.remove_job(name)
+            logger.info("JobScheduler: removed job '%s'.", name)
+            return True
+        except Exception as e:
+            logger.error("JobScheduler: failed to remove job '%s': %s", name, e)
             return False
 
     def start(self):

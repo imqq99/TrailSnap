@@ -28,6 +28,18 @@ class FaceIdentity(Base):
     # Relationships
     faces = relationship("Face", back_populates="identity", foreign_keys="Face.face_identity_id")
 
+    __table_args__ = (
+        Index(
+            "ix_face_identities_owner_list",
+            "owner_id",
+            "is_deleted",
+            "is_hidden",
+            "identity_name",
+            "default_face_id",
+            "id",
+        ),
+    )
+
 class Face(Base):
     __tablename__ = "faces"
 
@@ -53,18 +65,26 @@ class Face(Base):
         Index("ix_faces_unclustered", "id", "photo_id",
               sqlite_where=text("face_cluster_id IS NULL AND is_deleted = false AND face_feature IS NOT NULL"),
               postgresql_where=text("face_cluster_id IS NULL AND is_deleted = false AND face_feature IS NOT NULL")),
-        # 为photo_id加索引：命名规范「idx_表名_字段名」
-        Index("idx_face_photo_id", "photo_id"),
-        Index("ix_faces_photo_identity", "photo_id", "face_identity_id"),
+        Index("ix_faces_photo_identity", "photo_id", "face_identity_id", "is_deleted"),
         # 为face_identity_id加索引
         Index("idx_face_identity_id", "face_identity_id"),
         Index(
             "ix_faces_identity_alive",
             "face_identity_id",
             "photo_id",
+            "is_deleted",
             postgresql_where=text("is_deleted = false"),
             sqlite_where=text("is_deleted = false"),
         ),
+        Index(
+            "ix_faces_cover_sqlite",
+            "id",
+            "photo_id",
+            "face_rect",
+            "face_confidence",
+            "recognize_confidence",
+            "is_deleted",
+        ).ddl_if(dialect="sqlite"),
         # 向量索引
         Index(
             "idx_face_feature",

@@ -19,6 +19,9 @@
     <!-- 移动端底部 Tab 栏（fixed，仅 <768px 显示） -->
     <BottomNav />
 
+    <!-- 全局 ⌘K 寻影指令台 -->
+    <CommandSpotlight />
+
     <!-- Agent 聊天弹窗 -->
     <AgentChat v-model="isAgentOpen" />
 
@@ -39,6 +42,7 @@ import Sidebar from '@/layouts/Sidebar.vue';
 // 内部的动态 import 切到独立 chunk，不会回流到 entry，首屏体积不受影响。
 import AgentChat from '@/views/agent/AgentChat.vue';
 import NotificationDrawer from '@/components/NotificationDrawer.vue';
+import CommandSpotlight from '@/components/CommandSpotlight.vue';
 // 从根组件注入主题（避免重复 provide 导致主题状态分裂）
 import { injectTheme } from '@/composables/useTheme';
 import { useUiStore } from '@/stores/uiStore';
@@ -69,6 +73,12 @@ watch(isDarkMode, dark => {
   --ts-journal-serif: "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", Georgia, serif;
 }
 .ts-app-shell .ts-main-scroll { scrollbar-color: var(--ts-color-border) transparent; }
+@media (min-width: 768px) {
+  /* 为所有常规浏览页预留稳定滚动槽，避免在短页（分类/工具箱/短设置）与长页之间切换时内容区左右跳动；全屏沉浸地图与日记本除外 */
+  .ts-app-shell .ts-main-scroll:not(:has(.location-immersive, .photo-diary-mode)) {
+    scrollbar-gutter: stable;
+  }
+}
 .ts-app-shell .ts-browse-header :is(button, a):focus-visible { outline-color: var(--ts-journal-focus); }
 @media (prefers-reduced-motion: reduce) {
   .ts-app-shell, .ts-app-shell .ts-main-content { transition-duration: 0s; }

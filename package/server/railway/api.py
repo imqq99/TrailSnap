@@ -18,7 +18,7 @@ from datetime import date
 from railway.schemas import (
     StationRead, StationCreate, BaseResponse, StationSingleQuery, StationListQuery, StationListResponse,
     TrainScheduleRead, TrainScheduleListQuery, TrainScheduleSingleQuery, TrainScheduleBatchCreate, TrainListQuery,
-    TrainRead, TrainCreate, TrainOperationPlanRead, TrainOperationPlanListQuery,
+    TrainRead, TrainCreate, TrainOperationPlanRead, TrainOperationPlanListQuery, TrainOperationPlanListResponse,
     TrainOperationPlanSingleQuery, TrainOperationPlanCreate,
     TicketBatchRequest, TicketStats, TicketBatchResponse
 )
@@ -174,7 +174,7 @@ def query_operation_plan_single(
 
 @router.get(
     "/train-operation-plans",
-    response_model=BaseResponse[Dict[str, Any]],
+    response_model=BaseResponse[TrainOperationPlanListResponse],
     summary="运行计划列表查询（筛选+分页）"
 )
 def query_operation_plan_list(
@@ -406,14 +406,15 @@ def batch_calculate_stats(
     from railway.history_cache import HistoryCache
     cache = HistoryCache()
     results = []
-    for item in request.items:
-        try:
-            day = date.fromisoformat(item.date_time[:10]) if item.date_time else date.today()
-        except ValueError:
-            return BaseResponse(code=422, msg="乘车日期格式无效", data=None)
-        result = cache.resolve(item.train_code, day, item.departure_station, item.arrival_station)
-        results.append(TicketStats(id=item.id, distance_km=result['distance_km'],
-                                  duration_minutes=result['duration_minutes'], train_no=result['train_no']))
+    with cache.read_session():
+        for item in request.items:
+            try:
+                day = date.fromisoformat(item.date_time[:10]) if item.date_time else date.today()
+            except ValueError:
+                return BaseResponse(code=422, msg="乘车日期格式无效", data=None)
+            result = cache.resolve(item.train_code, day, item.departure_station, item.arrival_station)
+            results.append(TicketStats(id=item.id, distance_km=result['distance_km'],
+                                      duration_minutes=result['duration_minutes'], train_no=result['train_no']))
     return BaseResponse(data=results)
 
 

@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session, load_only
 from sqlalchemy import func, desc
 import sqlalchemy as sa
 
-from app.crud.photo_visibility import visible_photo
+from app.crud.photo_visibility import covering_visible_photo, visible_photo
+from app.db.sql import in_uuid_values, is_sqlite_session
 from app.db.models.face import Face, FaceIdentity
 from app.db.models.person_timeline import PersonTimelineHide
 from app.db.models.photo import Photo
@@ -19,25 +20,87 @@ logger = logging.getLogger(__name__)
 
 
 def _identity_photo_counts(db, owner_id=None, photo_id=None, active_only=False):
-    """Count narrow face relations without fetching feature vectors on SQLite."""
-    faces = sa.select(Face.photo_id, Face.face_identity_id).where(
-        Face.face_identity_id.isnot(None)
-    )
+    """Count narrow face relations via covering indexes without touching feature vectors."""
+    faces_tbl = Face.__table__
+    photos_tbl = Photo.__table__
+    use_sqlite = is_sqlite_session(db)
+    query = db.query(
+        faces_tbl.c.face_identity_id.label("face_identity_id"),
+        func.count(sa.distinct(faces_tbl.c.photo_id)).label("count"),
+    ).filter(faces_tbl.c.face_identity_id.isnot(None))
+    if use_sqlite and active_only and photo_id is None:
+        query = query.with_hint(faces_tbl, "INDEXED BY ix_faces_identity_alive", dialect_name="sqlite")
     if photo_id:
-        faces = faces.where(Face.photo_id == photo_id)
+        query = query.filter(faces_tbl.c.photo_id == photo_id)
     if active_only:
-        # Match the existing partial covering index's predicate on SQLite too.
-        faces = faces.where(Face.is_deleted == sa.literal_column("false"))
-    relations = faces.cte("identity_photo_relations").prefix_with("MATERIALIZED", dialect="sqlite")
-    query = db.query(relations.c.face_identity_id,
-                     func.count(sa.distinct(relations.c.photo_id)).label("count"))
+        # Match ix_faces_identity_alive's partial predicate and columns for a covering scan.
+        query = query.filter(faces_tbl.c.is_deleted == sa.literal_column("false"))
     if owner_id:
-        photos = sa.select(Photo.id).where(Photo.owner_id == owner_id)
-        if active_only:
-            photos = photos.where(Photo.is_deleted == False, visible_photo())
-        visible = photos.cte("identity_owner_photos")
-        query = query.join(visible, visible.c.id == relations.c.photo_id)
-    return query.group_by(relations.c.face_identity_id).subquery()
+        if use_sqlite and photo_id is None:
+            # On single-user / desktop SQLite libraries 99%+ of photos are visible.
+            # Scanning the tiny complement set (other-owner / deleted / hidden / vaulted)
+            # inside ix_photos_owner_visible_id avoids materializing and indexing 80k+
+            # visible UUIDs on cold queries and prevents non-covering index hijacking.
+            def _cov_select(cond):
+                return (
+                    sa.select(photos_tbl.c.id)
+                    .with_hint(photos_tbl, "INDEXED BY ix_photos_owner_visible_id", dialect_name="sqlite")
+                    .where(cond)
+                )
+
+            excluded_branches = [
+                _cov_select(photos_tbl.c.owner_id.is_(None)),
+                _cov_select(photos_tbl.c.owner_id < owner_id),
+                _cov_select(photos_tbl.c.owner_id > owner_id),
+            ]
+            if active_only:
+                excluded_branches.extend([
+                    _cov_select(sa.and_(photos_tbl.c.owner_id == owner_id, photos_tbl.c.is_deleted == sa.true())),
+                    _cov_select(sa.and_(
+                        photos_tbl.c.owner_id == owner_id,
+                        photos_tbl.c.is_deleted == sa.false(),
+                        photos_tbl.c.is_hidden == sa.true(),
+                    )),
+                    _cov_select(sa.and_(
+                        photos_tbl.c.owner_id == owner_id,
+                        photos_tbl.c.is_deleted == sa.false(),
+                        photos_tbl.c.is_hidden == sa.false(),
+                        photos_tbl.c.vault_id.isnot(None),
+                    )),
+                ])
+            excluded = (
+                sa.union_all(*excluded_branches)
+                .cte("identity_excluded_photos")
+                .prefix_with("MATERIALIZED", dialect="sqlite")
+            )
+            query = query.filter(~sa.exists(sa.select(1).where(excluded.c.id == faces_tbl.c.photo_id)))
+        elif use_sqlite and photo_id is not None:
+            single_conds = [
+                photos_tbl.c.owner_id == owner_id,
+                photos_tbl.c.id == photo_id,
+            ]
+            if active_only:
+                single_conds.extend([
+                    photos_tbl.c.is_deleted == sa.false(),
+                    covering_visible_photo(photos_tbl.c),
+                ])
+            single_photo = (
+                sa.select(1)
+                .select_from(photos_tbl)
+                .with_hint(photos_tbl, "INDEXED BY ix_photos_owner_visible_id", dialect_name="sqlite")
+                .where(*single_conds)
+            )
+            query = query.filter(sa.exists(single_photo))
+        else:
+            photos = sa.select(photos_tbl.c.id).where(photos_tbl.c.owner_id == owner_id)
+            if active_only:
+                photos = photos.where(
+                    photos_tbl.c.is_deleted == sa.false(),
+                    covering_visible_photo(photos_tbl.c),
+                )
+            visible = photos.cte("identity_owner_photos").prefix_with("MATERIALIZED", dialect="sqlite")
+            query = query.filter(sa.exists(sa.select(1).where(visible.c.id == faces_tbl.c.photo_id)))
+    return query.group_by(faces_tbl.c.face_identity_id).subquery()
 
 # Face Operations
 def create_face(db: Session, obj_in: schemas.FaceCreate) -> Face:
@@ -241,66 +304,134 @@ def get_identities_with_details(
     # 否则删除进回收站的照片仍计入列表数量，与详情页不一致（REQ-266）。
     face_counts_subq = _identity_photo_counts(db, owner_id, photo_id, active_only=True)
 
-    # 2. 主查询：关联FaceIdentity + 统计数 + 默认人脸 + 照片
-    count_condition = func.coalesce(face_counts_subq.c.count, 0) >= min_photos
-    if include_named_below_threshold:
-        count_condition = sa.or_(count_condition, sa.and_(
-            func.length(func.trim(FaceIdentity.identity_name)) > 0,
-            FaceIdentity.identity_name != '未命名',
-        ))
-    if visibility_types and "hidden" in visibility_types:
-        # The explicit hidden filter is also the recovery entry for empty identities.
-        count_condition = sa.or_(count_condition, FaceIdentity.is_hidden.is_(True))
-    query = db.query(
-        FaceIdentity,
-        func.coalesce(face_counts_subq.c.count, 0).label("count"),  # 空值转0
-        Face,
-        Photo
-    ).outerjoin(
-        face_counts_subq, FaceIdentity.id == face_counts_subq.c.face_identity_id
-    ).outerjoin(
-        Face, FaceIdentity.default_face_id == Face.id
-    ).outerjoin(
-        Photo, sa.and_(Face.photo_id == Photo.id, visible_photo())
-    ).filter(
-        count_condition
-    )
+    # 2. 主查询：先在窄索引与聚合计数上完成过滤、排序与 LIMIT 分页，
+    #    仅对命中的 Top-N 人物回填默认人脸与封面照片，避免全量关联触发 SQLite 4KB 向量溢出页追读。
+    if isinstance(db, Session):
+        ident_tbl = FaceIdentity.__table__
+        use_sqlite = is_sqlite_session(db)
+        top_count_cond = func.coalesce(face_counts_subq.c.count, 0) >= min_photos
+        if include_named_below_threshold:
+            top_count_cond = sa.or_(top_count_cond, sa.and_(
+                func.length(func.trim(ident_tbl.c.identity_name)) > 0,
+                ident_tbl.c.identity_name != '未命名',
+            ))
+        if visibility_types and "hidden" in visibility_types:
+            top_count_cond = sa.or_(top_count_cond, ident_tbl.c.is_hidden.is_(True))
 
-    # NEW: Filter by owner_id in main query
-    if owner_id:
-        query = query.filter(FaceIdentity.owner_id == owner_id)
-    query = query.filter(FaceIdentity.is_deleted == False)  # exclude soft-deleted (merged) identities
+        top_stmt = sa.select(
+            ident_tbl.c.id.label("identity_id"),
+            ident_tbl.c.is_hidden.label("sort_hidden"),
+            func.coalesce(face_counts_subq.c.count, 0).label("count"),
+            face_counts_subq.c.count.label("raw_count"),
+        ).select_from(
+            ident_tbl.outerjoin(face_counts_subq, ident_tbl.c.id == face_counts_subq.c.face_identity_id)
+        ).where(top_count_cond)
 
-    # 2.1 筛选逻辑
-    if visibility_types:
-        conditions = []
-        if 'named' in visibility_types:
-            conditions.append(sa.and_(FaceIdentity.is_hidden == False, FaceIdentity.identity_name != '未命名'))
-        if 'unnamed' in visibility_types:
-            conditions.append(sa.and_(FaceIdentity.is_hidden == False, FaceIdentity.identity_name == '未命名'))
-        if 'hidden' in visibility_types:
-            conditions.append(FaceIdentity.is_hidden == True)
+        if owner_id:
+            if use_sqlite:
+                top_stmt = top_stmt.with_hint(
+                    ident_tbl, "INDEXED BY ix_face_identities_owner_list", dialect_name="sqlite"
+                )
+            top_stmt = top_stmt.where(ident_tbl.c.owner_id == owner_id)
+        top_stmt = top_stmt.where(ident_tbl.c.is_deleted == sa.false())
 
-        if conditions:
-            query = query.filter(sa.or_(*conditions))
-        else:
-            # 如果提供了空列表，则不返回任何结果
-            query = query.filter(sa.false())
+        if visibility_types:
+            conditions = []
+            if 'named' in visibility_types:
+                conditions.append(sa.and_(ident_tbl.c.is_hidden == sa.false(), ident_tbl.c.identity_name != '未命名'))
+            if 'unnamed' in visibility_types:
+                conditions.append(sa.and_(ident_tbl.c.is_hidden == sa.false(), ident_tbl.c.identity_name == '未命名'))
+            if 'hidden' in visibility_types:
+                conditions.append(ident_tbl.c.is_hidden == sa.true())
+            top_stmt = top_stmt.where(sa.or_(*conditions) if conditions else sa.false())
 
-    # 3. 仅当photo_id有值时：筛选「该身份在该photo_id下有人脸」
-    if photo_id:
-        # 方式1：通过face_counts_subq的count>0筛选（推荐）
-        query = query.filter(face_counts_subq.c.count.isnot(None))
-        # 方式2（备选）：子查询筛选有该photo_id人脸的身份ID
-        # photo_identity_ids = db.query(Face.face_identity_id).filter(
-        #     Face.photo_id == photo_id, Face.is_deleted == False
-        # ).subquery()
-        # query = query.filter(FaceIdentity.id.in_(photo_identity_ids))
+        if photo_id:
+            top_stmt = top_stmt.where(face_counts_subq.c.count.isnot(None))
 
-    # 4. 排序+分页
-    query = query.order_by(FaceIdentity.is_hidden.asc(), face_counts_subq.c.count.desc().nullslast()).offset(skip).limit(limit)
-    query = query.options(load_only(Face.id, Face.photo_id, Face.face_rect,
-                                   Face.face_confidence, Face.recognize_confidence))
+        top_subq = (
+            top_stmt.order_by(
+                ident_tbl.c.is_hidden.asc(),
+                face_counts_subq.c.count.desc().nullslast(),
+                ident_tbl.c.id.asc(),
+            )
+            .offset(skip)
+            .limit(limit)
+            .subquery("top_identities")
+        )
+
+        query = (
+            db.query(
+                FaceIdentity,
+                top_subq.c.count.label("count"),
+                Face,
+                Photo,
+            )
+            .select_from(top_subq)
+            .join(FaceIdentity, FaceIdentity.id == top_subq.c.identity_id)
+            .outerjoin(Face, FaceIdentity.default_face_id == Face.id)
+            .outerjoin(Photo, sa.and_(Face.photo_id == Photo.id, visible_photo()))
+            .order_by(
+                top_subq.c.sort_hidden.asc(),
+                top_subq.c.raw_count.desc().nullslast(),
+                FaceIdentity.id.asc(),
+            )
+            .options(
+                load_only(
+                    Face.id,
+                    Face.photo_id,
+                    Face.face_rect,
+                    Face.face_confidence,
+                    Face.recognize_confidence,
+                )
+            )
+        )
+        if use_sqlite:
+            query = query.with_hint(Face, "INDEXED BY ix_faces_cover_sqlite", dialect_name="sqlite")
+    else:
+        count_condition = func.coalesce(face_counts_subq.c.count, 0) >= min_photos
+        if include_named_below_threshold:
+            count_condition = sa.or_(count_condition, sa.and_(
+                func.length(func.trim(FaceIdentity.identity_name)) > 0,
+                FaceIdentity.identity_name != '未命名',
+            ))
+        if visibility_types and "hidden" in visibility_types:
+            # The explicit hidden filter is also the recovery entry for empty identities.
+            count_condition = sa.or_(count_condition, FaceIdentity.is_hidden.is_(True))
+        query = db.query(
+            FaceIdentity,
+            func.coalesce(face_counts_subq.c.count, 0).label("count"),  # 空值转0
+            Face,
+            Photo
+        ).outerjoin(
+            face_counts_subq, FaceIdentity.id == face_counts_subq.c.face_identity_id
+        ).outerjoin(
+            Face, FaceIdentity.default_face_id == Face.id
+        ).outerjoin(
+            Photo, sa.and_(Face.photo_id == Photo.id, visible_photo())
+        ).filter(
+            count_condition
+        )
+
+        if owner_id:
+            query = query.filter(FaceIdentity.owner_id == owner_id)
+        query = query.filter(FaceIdentity.is_deleted == False)
+
+        if visibility_types:
+            conditions = []
+            if 'named' in visibility_types:
+                conditions.append(sa.and_(FaceIdentity.is_hidden == False, FaceIdentity.identity_name != '未命名'))
+            if 'unnamed' in visibility_types:
+                conditions.append(sa.and_(FaceIdentity.is_hidden == False, FaceIdentity.identity_name == '未命名'))
+            if 'hidden' in visibility_types:
+                conditions.append(FaceIdentity.is_hidden == True)
+            query = query.filter(sa.or_(*conditions) if conditions else sa.false())
+
+        if photo_id:
+            query = query.filter(face_counts_subq.c.count.isnot(None))
+
+        query = query.order_by(FaceIdentity.is_hidden.asc(), face_counts_subq.c.count.desc().nullslast()).offset(skip).limit(limit)
+        query = query.options(load_only(Face.id, Face.photo_id, Face.face_rect,
+                                       Face.face_confidence, Face.recognize_confidence))
 
     results = []
 
@@ -330,8 +461,93 @@ def get_identities_with_details(
         ))
     return results
 
+def get_identity_with_details(
+    db: Session,
+    identity_id: UUID,
+    owner_id: Optional[UUID] = None,
+) -> Optional[FaceIdentitySchema]:
+    """Fetch a single identity (including hidden or low-photo ones) with active count and cover."""
+    faces_tbl = Face.__table__
+    photos_tbl = Photo.__table__
+
+    photo_filter = [
+        photos_tbl.c.id == faces_tbl.c.photo_id,
+        photos_tbl.c.is_deleted == sa.false(),
+        covering_visible_photo(photos_tbl.c),
+    ]
+    if owner_id:
+        photo_filter.append(photos_tbl.c.owner_id == owner_id)
+
+    use_sqlite = is_sqlite_session(db)
+    photo_subq = sa.select(1).select_from(photos_tbl).where(*photo_filter)
+    if use_sqlite and owner_id:
+        photo_subq = photo_subq.with_hint(photos_tbl, "INDEXED BY ix_photos_owner_visible_id", dialect_name="sqlite")
+
+    count_stmt = sa.select(func.count(sa.distinct(faces_tbl.c.photo_id))).select_from(
+        faces_tbl
+    ).where(
+        faces_tbl.c.face_identity_id == identity_id,
+        faces_tbl.c.is_deleted == sa.literal_column("false"),
+        sa.exists(photo_subq),
+    )
+
+    query = db.query(
+        FaceIdentity,
+        count_stmt.scalar_subquery().label("count"),
+        Face,
+        Photo,
+    ).outerjoin(
+        Face, sa.and_(FaceIdentity.default_face_id == Face.id, Face.is_deleted == False)
+    ).outerjoin(
+        Photo, sa.and_(Face.photo_id == Photo.id, Photo.is_deleted == False, visible_photo())
+    ).filter(
+        FaceIdentity.id == identity_id,
+        FaceIdentity.is_deleted == False,
+    )
+    if owner_id:
+        query = query.filter(FaceIdentity.owner_id == owner_id)
+
+    query = query.options(load_only(
+        Face.id, Face.photo_id, Face.face_rect,
+        Face.face_confidence, Face.recognize_confidence,
+    ))
+    if use_sqlite:
+        query = query.with_hint(Face, "INDEXED BY ix_faces_cover_sqlite", dialect_name="sqlite")
+    row = query.first()
+    if not row:
+        return None
+
+    identity, count, default_face, photo = row
+    cover = None
+    if default_face and photo:
+        cover = schemas.CoverPhotoInfo(
+            photo_id=default_face.photo_id,
+            face_rect=default_face.face_rect,
+            face_confidence=default_face.face_confidence,
+            recognize_confidence=default_face.recognize_confidence,
+        )
+
+    return FaceIdentitySchema(
+        id=identity.id,
+        identity_name=identity.identity_name,
+        default_face_id=identity.default_face_id,
+        description=identity.description,
+        tags=identity.tags,
+        face_count=count or 0,
+        cover_photo=cover,
+        cover=photo,
+        is_hidden=identity.is_hidden,
+        create_time=identity.create_time,
+        update_time=identity.update_time,
+    )
+
+
 def get_identities_by_photo_id(db: Session, photo_id: UUID, owner_id: Optional[UUID] = None) -> List[FaceIdentitySchema]:
-    # 1. 主查询：单次拿所有 Face + Identity + Photo
+    from sqlalchemy.orm import load_only
+    from app.crud.photo_visibility import covering_visible_photo
+    from app.db.sql import is_sqlite_session
+
+    # 1. 主查询：单次拿所有 Face + Identity + Photo（排除 512 维向量 BLOB）
     query = db.query(Face, FaceIdentity, Photo).join(
         FaceIdentity, Face.face_identity_id == FaceIdentity.id
     ).join(
@@ -341,6 +557,18 @@ def get_identities_by_photo_id(db: Session, photo_id: UUID, owner_id: Optional[U
         Face.is_deleted == False,
         FaceIdentity.is_deleted == False
     )
+    if isinstance(db, Session):
+        query = query.options(
+            load_only(
+                Face.id,
+                Face.photo_id,
+                Face.face_identity_id,
+                Face.face_rect,
+                Face.face_confidence,
+                Face.recognize_confidence,
+            ),
+            load_only(Photo.id, Photo.owner_id, Photo.is_deleted, Photo.is_hidden, Photo.vault_id),
+        )
     if owner_id:
         query = query.filter(Photo.owner_id == owner_id)
 
@@ -349,17 +577,36 @@ def get_identities_by_photo_id(db: Session, photo_id: UUID, owner_id: Optional[U
         return []
 
     # 2. 单次聚合：取所有相关 identity 的总 face 数（替代原 N+1 循环 count）。
-    # 与主查询同口径：排除软删除照片上的人脸（REQ-266）。
+    # 与主查询同口径：排除软删除照片上的人脸（REQ-266）；SQLite 下直接走覆盖索引。
     identity_ids = {identity.id for _, identity, _ in rows}
-    count_rows = db.query(
-        Face.face_identity_id, func.count(Face.id)
-    ).join(
-        Photo, Face.photo_id == Photo.id
-    ).filter(
-        Face.face_identity_id.in_(identity_ids),
-        Face.is_deleted == False,
-        Photo.is_deleted == False, visible_photo()
-    ).group_by(Face.face_identity_id).all()
+    if isinstance(db, Session) and is_sqlite_session(db):
+        f_table = Face.__table__
+        p_table = Photo.__table__
+        f_tbl = f_table.c
+        p_tbl = p_table.c
+        count_stmt = (
+            sa.select(f_tbl.face_identity_id, func.count(f_tbl.id))
+            .select_from(f_table.join(p_table, f_tbl.photo_id == p_tbl.id))
+            .where(
+                f_tbl.face_identity_id.in_(identity_ids),
+                f_tbl.is_deleted == sa.false(),
+                p_tbl.is_deleted == sa.false(),
+                covering_visible_photo(p_tbl),
+            )
+        )
+        if owner_id:
+            count_stmt = count_stmt.where(p_tbl.owner_id == owner_id)
+        count_rows = db.execute(count_stmt.group_by(f_tbl.face_identity_id)).all()
+    else:
+        count_rows = db.query(
+            Face.face_identity_id, func.count(Face.id)
+        ).join(
+            Photo, Face.photo_id == Photo.id
+        ).filter(
+            Face.face_identity_id.in_(identity_ids),
+            Face.is_deleted == False,
+            Photo.is_deleted == False, visible_photo()
+        ).group_by(Face.face_identity_id).all()
     face_counts = {fid: cnt for fid, cnt in count_rows}
 
     # 3. 构结果（O(N) 内存组装，无额外查询）
@@ -387,13 +634,15 @@ def get_identities_by_photo_id(db: Session, photo_id: UUID, owner_id: Optional[U
     return results
 
 def get_identity_photos(db: Session, identity_id: UUID, skip: int = 0, limit: int = 50, owner_id: Optional[UUID] = None) -> List[Photo]:
-    query = db.query(Photo).distinct(Photo.id).join(Face).filter(
-        Face.face_identity_id == identity_id,
-        Photo.id == Face.photo_id
+    faces_tbl = Face.__table__
+    matched_photo_ids = sa.select(faces_tbl.c.photo_id).where(
+        faces_tbl.c.face_identity_id == identity_id,
+        faces_tbl.c.is_deleted == sa.literal_column("false"),
     )
+    query = db.query(Photo).filter(Photo.id.in_(matched_photo_ids))
     if owner_id:
         query = query.filter(Photo.owner_id == owner_id, Photo.is_deleted == False, visible_photo())
-    return query.order_by(desc(Photo.id)).offset(skip).limit(limit).all()
+    return query.order_by(Photo.photo_time.desc().nullslast(), desc(Photo.id)).offset(skip).limit(limit).all()
 
 def get_group_albums(
     db: Session,
@@ -411,33 +660,69 @@ def get_group_albums(
     #    distinct photo 数 >= min_photos，未隐藏、未软删）
     photo_counts_subq = _identity_photo_counts(db, owner_id, active_only=True)
 
-    displayable_rows = db.query(photo_counts_subq.c.face_identity_id).join(
-        FaceIdentity, FaceIdentity.id == photo_counts_subq.c.face_identity_id
+    displayable_query = db.query(
+        FaceIdentity.id,
+        FaceIdentity.identity_name,
+    ).join(
+        photo_counts_subq, FaceIdentity.id == photo_counts_subq.c.face_identity_id
     ).filter(
         FaceIdentity.is_deleted == False,
         FaceIdentity.is_hidden == False,
         photo_counts_subq.c.count >= min_photos
     )
     if owner_id:
-        displayable_rows = displayable_rows.filter(FaceIdentity.owner_id == owner_id)
-    displayable_ids = {row.face_identity_id for row in displayable_rows.all()}
+        displayable_query = displayable_query.filter(FaceIdentity.owner_id == owner_id)
+    identity_names = {row.id: row.identity_name for row in displayable_query.all()}
+    displayable_ids = set(identity_names.keys())
     if len(displayable_ids) < 2:
         return []
 
-    # 2. 每张照片里的可展示人物集合（只统计活跃照片）
-    face_rows = db.query(Face.photo_id, Face.face_identity_id).join(
-        Photo, Face.photo_id == Photo.id
-    ).filter(
-        Face.face_identity_id.in_(displayable_ids),
-        Face.is_deleted == False,
-        Photo.is_deleted == False, visible_photo()
-    )
+    # 2. 通过窄覆盖索引一次性读取可见活跃照片上的人脸归属与拍摄时间，
+    #    避免在 SQLite 上对每张照片做 IN (displayable_ids) 的千万次 B-Tree 探测。
+    faces_tbl = Face.__table__
+    photos_tbl = Photo.__table__
     if owner_id:
-        face_rows = face_rows.filter(Photo.owner_id == owner_id)
+        vis_stmt = sa.select(
+            photos_tbl.c.id,
+            photos_tbl.c.photo_time,
+        ).where(
+            photos_tbl.c.owner_id == owner_id,
+            photos_tbl.c.is_deleted == sa.false(),
+            covering_visible_photo(photos_tbl.c),
+        )
+        if is_sqlite_session(db):
+            vis_stmt = vis_stmt.with_hint(photos_tbl, "INDEXED BY ix_photos_owner_visible_id", dialect_name="sqlite")
+        visible_photos = vis_stmt.cte("group_visible_photos").prefix_with("MATERIALIZED", dialect="sqlite")
+        rel_stmt = sa.select(
+            faces_tbl.c.photo_id,
+            faces_tbl.c.face_identity_id,
+            visible_photos.c.photo_time,
+        ).select_from(
+            faces_tbl.join(visible_photos, visible_photos.c.id == faces_tbl.c.photo_id)
+        ).where(
+            faces_tbl.c.face_identity_id.isnot(None),
+            faces_tbl.c.is_deleted == sa.literal_column("false"),
+        )
+    else:
+        rel_stmt = sa.select(
+            faces_tbl.c.photo_id,
+            faces_tbl.c.face_identity_id,
+            photos_tbl.c.photo_time,
+        ).select_from(
+            faces_tbl.join(photos_tbl, photos_tbl.c.id == faces_tbl.c.photo_id)
+        ).where(
+            faces_tbl.c.face_identity_id.isnot(None),
+            faces_tbl.c.is_deleted == sa.literal_column("false"),
+            photos_tbl.c.is_deleted == sa.false(),
+            covering_visible_photo(photos_tbl.c),
+        )
 
     members_by_photo: Dict[UUID, set] = {}
-    for photo_id, identity_id in face_rows.distinct().all():
-        members_by_photo.setdefault(photo_id, set()).add(identity_id)
+    photo_times: Dict[UUID, object] = {}
+    for photo_id, identity_id, photo_time in db.execute(rel_stmt):
+        if identity_id in displayable_ids:
+            members_by_photo.setdefault(photo_id, set()).add(identity_id)
+            photo_times[photo_id] = photo_time
 
     # 3. 按“可展示人物组合”聚合照片。每张照片只贡献给它实际包含的组合，
     #    不做超集归并（“张三+李四”相册不含三人照；三人照属于“张三+李四+王五”）
@@ -450,21 +735,15 @@ def get_group_albums(
         return []
 
     # Rank narrow timestamps first; only hydrate the selected cover per group.
-    all_photo_ids = {pid for pids in photos_by_group.values() for pid in pids}
-    photo_times = dict(db.query(Photo.id, Photo.photo_time).filter(Photo.id.in_(all_photo_ids)).all())
     cover_ids = {
-        members: max((pid for pid in pids if pid in photo_times),
-                     key=lambda pid: (photo_times[pid] is not None, photo_times[pid]), default=None)
+        members: max(pids, key=lambda pid: (photo_times.get(pid) is not None, photo_times.get(pid)), default=None)
         for members, pids in photos_by_group.items()
     }
+    selected_cover_ids = {pid for pid in cover_ids.values() if pid is not None}
     photos_by_id = {
         photo.id: photo
-        for photo in db.query(Photo).filter(Photo.id.in_({pid for pid in cover_ids.values() if pid is not None}))
-    }
-    identity_names = {
-        identity.id: identity.identity_name
-        for identity in db.query(FaceIdentity.id, FaceIdentity.identity_name).filter(FaceIdentity.id.in_(displayable_ids))
-    }
+        for photo in db.query(Photo).filter(in_uuid_values(db, Photo.id, selected_cover_ids)).all()
+    } if selected_cover_ids else {}
 
     # 5. 组装：按成员 id 排序保证组合内顺序稳定，按 photo_count 倒序
     results = []

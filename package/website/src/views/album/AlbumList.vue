@@ -1,11 +1,20 @@
 <template>
-  <div class="ts-browse-page album-library mx-auto w-full max-w-screen-2xl px-[var(--ts-page-gutter)] pb-6">
+  <div class="ts-browse-page album-library mx-auto w-full max-w-screen-2xl px-[var(--ts-page-gutter)] pb-8">
     <!-- Header -->
-    <div class="ts-browse-header album-masthead flex items-center justify-between gap-3">
+    <header class="journal-index-header album-masthead mb-4 md:mb-6 flex items-center justify-between gap-3">
       <div class="min-w-0">
         <h1 class="journal-page-title">相册</h1>
       </div>
-      <div v-glass-refraction class="ts-liquid-glass ts-glass-toolbar flex shrink-0" aria-label="相册工具栏">
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          class="hidden md:inline-flex items-center gap-1.5 h-10 px-3.5 rounded-full border border-[var(--ts-color-border)] bg-[var(--ts-glass-bg)] text-xs font-semibold text-[var(--ts-color-text-secondary)] hover:text-[var(--ts-color-text)] hover:border-[var(--ts-journal-focus)] transition-all"
+          @click="startTravelAlbum()"
+        >
+          <WandSparkles class="h-3.5 w-3.5 text-[var(--ts-journal-focus)]" />
+          <span>AI 整理旅行</span>
+        </button>
+        <div v-glass-refraction class="ts-liquid-glass ts-glass-toolbar flex shrink-0" aria-label="相册工具栏">
         <button ref="albumSearchTrigger" class="ts-glass-button" aria-label="搜索相册" :aria-expanded="showAlbumSearch" @click="toggleAlbumSearch"><Search class="h-5 w-5" /></button>
         <div class="relative">
           <button class="ts-glass-button album-create-button" aria-label="新建相册" :aria-expanded="showCreateActions" aria-haspopup="menu" @click="showAlbumActions = false; showCreateActions = !showCreateActions"><Plus class="h-5 w-5" /></button>
@@ -21,8 +30,9 @@
       <button class="ts-action-row" @click="showAlbumActions = false; startMemoryDetective()"><SearchCheck />回忆侦探</button>
       <button class="ts-action-row" @click="showAlbumActions = false; router.push('/agent/actions')"><History />操作记录</button>
     </AdaptiveMenu>
+        </div>
       </div>
-    </div>
+    </header>
 
     <div v-if="showAlbumSearch" class="album-searchbox">
       <Search aria-hidden="true" />
@@ -43,13 +53,13 @@
           <article v-for="album in displayedAlbums" :key="album.id" class="album-book">
             <RouterLink :to="`/album/${album.id}`" class="album-book-link" :aria-label="`打开相册 ${album.title}`" @click.capture="guardAlbumClick" @touchstart.passive="onAlbumTouchStart(album, $event)">
               <div class="album-book-cover">
-                <img v-if="album.cover.id && !failedAlbumCovers.has(album.cover.thumbnail)" :src="album.cover.preview || album.cover.thumbnail" alt="" loading="lazy" @error="failedAlbumCovers.add(album.cover.thumbnail)" />
+                <img v-if="album.cover?.id && !failedAlbumCovers.has(album.cover.thumbnail)" :src="album.cover.preview || album.cover.thumbnail" alt="" loading="lazy" @error="failedAlbumCovers.add(album.cover.thumbnail)" />
                 <FolderHeart v-else aria-hidden="true" class="album-book-placeholder" />
               </div>
               <div class="album-book-caption">
                 <span class="album-book-type" v-if="album.type === 'smart' || album.type === 'conditional'">{{ album.type === 'smart' ? '智能相册' : '条件相册' }}</span>
                 <h3>{{ album.title }}</h3>
-                <span>{{ album.count.toLocaleString('zh-CN') }} 个项目</span>
+                <span>{{ (album.count ?? 0).toLocaleString('zh-CN') }} 个项目</span>
               </div>
               <ArrowUpRight class="album-book-open" aria-hidden="true" />
             </RouterLink>
@@ -345,9 +355,10 @@ import type { MemoryItem } from '@/types/memory'
 import { thumbnailUrl } from '@/utils/mediaUrl'
 import AdaptiveMenu from '@/components/ui/AdaptiveMenu.vue';
 import ResponsiveDialog from '@/components/ui/ResponsiveDialog.vue'
-import { ref, reactive, onMounted, computed, nextTick, type Component } from 'vue'
+import { ref, reactive, onMounted, onActivated, computed, nextTick, type Component } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAlbumStore } from '@/stores/albumStore'
+import { useDataRevisionStore } from '@/stores/dataRevisionStore'
 import type { Album, FaceIdentity, CreateAlbumDto } from '@/types/album'
 import { ArrowUp, ArrowDown, ArrowUpRight, BookHeart, SlidersHorizontal, Search, MoreHorizontal, ChevronDown, Plus, Sparkles, Edit2, Trash2, Users, MapPin, FolderHeart, FolderOpen, Tag, Filter, History, SearchCheck, Stethoscope, WandSparkles, ChevronRight, X } from 'lucide-vue-next'
 import { albumService, type SmartAlbumRepresentative, type SmartAlbumSection } from '@/api/album'
@@ -363,7 +374,10 @@ import HorizontalStrip from '@/components/ui/HorizontalStrip.vue'
 
 const router = useRouter()
 const store = useAlbumStore()
+const revisionStore = useDataRevisionStore()
 const uiStore = useUiStore()
+
+defineOptions({ name: 'AlbumList' })
 
 const startTravelAlbum = () => {
   uiStore.openAgentWithPrompt('请加载 travel-album Skill，帮我自动发现最近值得整理的一段旅行。先展示少量旅行候选让我确认日期和地点；确认后挑选代表照片，生成旅行日志、个性化 HTML 和需要我确认的正式相册计划。不要替我执行相册计划。', true)
@@ -398,14 +412,24 @@ const memoryPreviews = ref<MemoryItem[]>([])
 const memoryTotal = ref(0)
 const memoryLoading = ref(false)
 const memoryLoadError = ref(false)
-const loadMemoryPreviews = async (append = false) => {
+let syncedMemoriesRevision = -1
+let memoryFetchedAt = 0
+const loadMemoryPreviews = async (append = false, force = false) => {
   if (memoryLoading.value) return
+  const targetRev = Math.max(revisionStore.revisions.memories, revisionStore.revisions.photos)
+  const withinFallbackTtl = revisionStore.sseConnected || (Date.now() - memoryFetchedAt < 60_000)
+  if (!append && !force && memoryFetchedAt > 0 && syncedMemoriesRevision === targetRev && withinFallbackTtl && !memoryLoadError.value) {
+    return
+  }
   memoryLoading.value = true
   memoryLoadError.value = false
   try {
     const data = await memoryApi.list('confirmed', append ? memoryPreviews.value.length : 0, 12)
-    memoryPreviews.value = append ? [...memoryPreviews.value, ...data.items] : data.items
-    memoryTotal.value = data.total
+    const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : []
+    memoryPreviews.value = append ? [...memoryPreviews.value, ...items] : items
+    memoryTotal.value = typeof data?.total === 'number' ? data.total : memoryPreviews.value.length
+    syncedMemoriesRevision = targetRev
+    memoryFetchedAt = Date.now()
   } catch { memoryLoadError.value = true }
   finally { memoryLoading.value = false }
 }
@@ -759,13 +783,9 @@ const submitForm = async () => {
       await albumService.createAlbum(payload)
     }
     
-    await store.fetchAlbums()
+    await store.fetchAlbums({ force: true })
     closeModal()
     ElMessage.success(isEditing.value ? '相册更新成功' : '相册创建成功')
-    // 500ms 之后再次查询数据
-    setTimeout(() => {
-      store.fetchAlbums()
-    }, 500)
   } catch (error) {
     console.error("Operation failed", error)
     ElMessage.error("操作失败")
@@ -795,8 +815,20 @@ const confirmDelete = async (album: Album) => {
   }
 }
 
+let albumListActivatedOnce = false
+
 onMounted(() => {
   void store.fetchAlbums().finally(() => { albumCollectionLoading.value = false })
+  void loadSmartOverview()
+  void loadMemoryPreviews()
+})
+
+onActivated(() => {
+  if (!albumListActivatedOnce) {
+    albumListActivatedOnce = true
+    return
+  }
+  void store.fetchAlbums()
   void loadSmartOverview()
   void loadMemoryPreviews()
 })
@@ -858,27 +890,95 @@ const onAlbumTouchStart = (album: Album, event: TouchEvent) => {
 .album-searchbox input { flex: 1; width: 0; padding-block: 8px; background: transparent; font-size: 16px; outline: none; }
 .album-searchbox input::-webkit-search-cancel-button { display: none; }
 .album-search-heading { margin-bottom: 12px; color: var(--ts-color-text-secondary); font-size: 14px; }
-.album-book-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.album-book, .album-book-skeleton { position: relative; min-width: 0; min-height: clamp(170px, 17vw, 264px); border-radius: 18px; }
+.album-book-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.album-book, .album-book-skeleton {
+  position: relative;
+  min-width: 0;
+  min-height: clamp(180px, 17.5vw, 276px);
+  border-radius: 6px 20px 20px 6px;
+  transition: transform 340ms var(--ts-ease-paper), box-shadow 340ms var(--ts-ease-paper);
+}
+/* 装帧书页叠层侧影 */
+.album-book::before {
+  content: '';
+  position: absolute;
+  inset: 4px -3px -4px 6px;
+  z-index: -1;
+  border-radius: 6px 20px 20px 6px;
+  background: var(--ts-color-surface-muted);
+  border: 1px solid var(--ts-color-border);
+  box-shadow: var(--ts-shadow-card);
+  transition: transform 340ms var(--ts-ease-paper);
+}
+@media (hover: hover) and (pointer: fine) {
+  .album-book:hover { transform: translate3d(0, -5px, 0); }
+  .album-book:hover::before { transform: translate3d(2px, 3px, 0); }
+}
 .album-book-skeleton { background: var(--ts-color-surface-muted); }
 .album-book-grid:not(.album-book-grid--search) > :first-child { grid-column: span 2; }
-.album-book-link { position: relative; isolation: isolate; display: flex; min-height: inherit; height: 100%; flex-direction: column; justify-content: end; overflow: hidden; border-radius: inherit; color: #f8fafc; background: #293548; }
-.album-book-link::after { content: ''; position: absolute; z-index: -1; inset: 0; background: linear-gradient(180deg, rgb(2 6 23 / 30%), transparent 30%, rgb(2 6 23 / 88%) 100%); }
-.album-book-cover { position: absolute; z-index: -2; inset: 0; display: grid; place-items: center; overflow: hidden; background: radial-gradient(ellipse at 70% 30%, #45556d, #1e293b 72%); }
-.album-book-cover img { width: 100%; height: 100%; object-fit: cover; transition: transform 500ms cubic-bezier(.22,.61,.36,1); }
-.album-book-grid:not(.album-book-grid--search) > :first-child img { object-position: center 67%; }
-.album-book-placeholder { width: 42px; height: 42px; color: var(--ts-journal-on-image); stroke-width: 1; }
+.album-book-link {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  min-height: inherit;
+  height: 100%;
+  flex-direction: column;
+  justify-content: end;
+  overflow: hidden;
+  border-radius: inherit;
+  color: #f8fafc;
+  background: #232b3b;
+  box-shadow: 0 18px 38px -22px rgb(15 14 12 / 48%), inset 0 0 0 1px rgb(255 255 255 / 12%);
+}
+/* 精装画册左侧书脊压痕高光（Cloth Book-Spine Crease） */
+.album-book-link::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 14px;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgb(255 255 255 / 26%) 0px,
+    rgb(255 255 255 / 6%) 2px,
+    rgb(0 0 0 / 38%) 4.5px,
+    rgb(255 255 255 / 16%) 6.5px,
+    transparent 13px
+  );
+}
+.album-book-link::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: linear-gradient(180deg, rgb(6 8 14 / 22%), transparent 34%, rgb(6 8 14 / 88%) 100%);
+}
+.album-book-cover { position: absolute; z-index: -2; inset: 0; display: grid; place-items: center; overflow: hidden; background: radial-gradient(ellipse at 70% 30%, #3b485e, #161d2a 72%); }
+.album-book-cover img { width: 100%; height: 100%; object-fit: cover; transition: transform 680ms cubic-bezier(.22, 1, .36, 1); }
+.album-book-grid:not(.album-book-grid--search) > :first-child img { object-position: center 62%; }
+.album-book-placeholder { width: 42px; height: 42px; color: var(--ts-journal-on-image); stroke-width: 1.2; }
 .album-book-link:hover img { transform: scale(1.065); }
 .album-book-link:focus-visible, .album-book-more:focus-visible { outline: 2px solid var(--ts-journal-on-image); outline-offset: -3px; }
-.album-book-caption { display: grid; justify-items: start; gap: 5px; padding: 16px 36px 16px 16px; }
-.album-book-caption h3 { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-family: var(--ts-journal-serif); font-size: clamp(19px, 2vw, 29px); font-weight: 700; line-height: 1.19; overflow-wrap: anywhere; }
-.album-book-caption span { color: #e2e8f0; font-size: 12px; font-weight: 550; }
-.album-book-caption .album-book-type { border-bottom: 1px solid var(--ts-journal-on-image); color: var(--ts-journal-on-image); padding-bottom: 3px; }
+.album-book-caption { display: grid; justify-items: start; gap: 5px; padding: 16px 38px 16px 22px; }
+.album-book-caption h3 { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-family: var(--ts-journal-serif); font-size: clamp(19px, 2vw, 28px); font-weight: 700; line-height: 1.18; letter-spacing: -.025em; overflow-wrap: anywhere; text-shadow: 0 2px 14px rgb(0 0 0 / 35%); }
+.album-book-caption span { color: rgb(241 245 249 / 86%); font-size: 12px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.album-book-caption .album-book-type {
+  padding: 2px 8px;
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 14%);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .04em;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
 .album-book-open { position: absolute; right: 12px; bottom: 17px; width: 17px; height: 17px; }
 .album-book-more { display: grid; position: absolute; top: 7px; right: 7px; width: 44px; height: 44px; place-items: center; border-radius: 50%; color: #f8fafc; background: rgb(15 23 42 / 68%); }
 .album-book-more:hover { background: #1e293b; }
 .album-book-more svg { width: 19px; }
-.album-masthead { margin-bottom: 16px; padding-block: 24px 14px; border-bottom: 1px solid var(--ts-color-divider); }
 .album-create-button { background: var(--ts-journal-action); color: white; }
 .album-create-button:hover { background: var(--ts-journal-action-hover); color: white; }
 .album-sections > section + section { border-top: 1px solid var(--ts-color-divider); padding-top: 14px; }
@@ -900,7 +1000,6 @@ const onAlbumTouchStart = (album: Album, event: TouchEvent) => {
   .album-book-more { top: 4px; right: 4px; }
   /* Leave part of the next square cover visible to invite horizontal swiping. */
   .album-library { --album-cover-columns: 2.6; --album-cover-gap: 10px; }
-  .album-library .album-masthead { margin-bottom: 10px; padding-block: 14px 8px; }
   .album-sections { gap: 16px; }
   .album-sections > section > h2 { margin-bottom: 4px; }
   .album-sections > section > h2 > :is(button, a) { position: relative; min-height: 36px; }

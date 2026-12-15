@@ -1,33 +1,43 @@
 <template>
-  <div v-if="store.error" class="ts-surface p-4 text-sm">
-    {{ store.error }}
-    <button class="ts-button" @click="store.fetch()">重试</button>
+  <div v-if="previewError" class="ts-surface p-4 text-sm">
+    {{ previewError }}
+    <button class="ts-button" @click="loadPreview(true)">重试</button>
   </div>
   <p
-    v-else-if="store.loading && !store.items.length"
+    v-else-if="previewLoading && !displayItems.length"
     class="text-sm text-gray-500 dark:text-gray-400"
   >
     正在加载票夹…
   </p>
-  <template v-else-if="store.items.length">
-    <HorizontalStrip label="票夹" strip-class="ticket-preview-strip" class="md:hidden">
-      <RouterLink v-for="ticket in store.items.slice(0, 6)" :key="ticket.key" :to="ticketLink(ticket)" class="ticket-preview-cover" :aria-label="`${ticketLabel(ticket.type)} ${ticket.title} ${ticket.code}`">
-        <TicketThumbnail :photo-id="ticket.photo_id" :type="ticket.type" class="ticket-preview-image" />
-        <p class="mt-1 truncate text-xs font-semibold text-[var(--ts-color-text)]">{{ ticket.title }}</p>
-        <p class="mt-0.5 truncate text-xs text-[var(--ts-color-text-secondary)]">{{ ticket.code || ticketLabel(ticket.type) }}</p>
-      </RouterLink>
+  <template v-else-if="displayItems.length">
+    <HorizontalStrip
+      label="票夹"
+      strip-class="ticket-preview-strip"
+      class="md:hidden"
+    >
+      <div
+        v-for="ticket in displayItems"
+        :key="ticket.key"
+        class="ticket-preview-item"
+      >
+        <WalletTicketCard
+          :ticket="ticket"
+          preview
+          @open="router.push(ticketLink(ticket))"
+        />
+      </div>
     </HorizontalStrip>
-  <div class="hidden gap-2.5 md:grid md:grid-cols-2 xl:grid-cols-3">
-    <WalletTicketCard
-      v-for="ticket in store.items.slice(0, 6)"
-      :key="ticket.key"
-      :ticket="ticket"
-      preview
-      @open="router.push(ticketLink(ticket))"
-    />
-  </div>
+    <div class="hidden gap-3 md:grid md:grid-cols-2 xl:grid-cols-3">
+      <WalletTicketCard
+        v-for="ticket in displayItems"
+        :key="ticket.key"
+        :ticket="ticket"
+        preview
+        @open="router.push(ticketLink(ticket))"
+      />
+    </div>
   </template>
-  <div v-else class="ts-surface p-4 flex flex-wrap items-center gap-3">
+  <div v-else class="ts-surface flex flex-wrap items-center gap-3 p-4">
     <Ticket class="h-7 w-7 text-primary-500" />
     <p class="text-sm text-gray-500 dark:text-gray-400">
       留下一张票据，找回一段经历
@@ -40,21 +50,82 @@
   </div>
 </template>
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { computed, onActivated, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import WalletTicketCard from "./WalletTicketCard.vue";
-import TicketThumbnail from "./TicketThumbnail.vue";
 import HorizontalStrip from "@/components/ui/HorizontalStrip.vue";
 import { Ticket } from "lucide-vue-next";
+import { ticketWalletApi } from "@/api/ticketWallet";
+import { useDataRevisionStore } from "@/stores/dataRevisionStore";
 import { useTicketWalletStore } from "@/stores/ticketWalletStore";
-import { ticketLink, ticketLabel } from "@/types/ticketWallet";
+import { ticketLink, type WalletTicket } from "@/types/ticketWallet";
 const router = useRouter();
 const store = useTicketWalletStore();
-onMounted(() => store.fetch());
+const revisionStore = useDataRevisionStore();
+const localPreview = ref<WalletTicket[]>([]);
+const previewLoading = ref(false);
+const previewError = ref("");
+let previewFetchedAt = 0;
+let syncedTicketsRev = -1;
+
+const displayItems = computed(() =>
+  store.hasLoaded && !store.stale ? store.items.slice(0, 6) : localPreview.value.slice(0, 6),
+);
+
+async function loadPreview(force = false) {
+  const targetRev = revisionStore.revisions.tickets;
+  if (store.hasLoaded && !store.stale && !force) {
+    syncedTicketsRev = targetRev;
+    return;
+  }
+  const withinFallbackTtl = revisionStore.sseConnected || Date.now() - previewFetchedAt < 60_000;
+  if (!force && previewFetchedAt > 0 && syncedTicketsRev === targetRev && withinFallbackTtl && !previewError.value) {
+    return;
+  }
+  if (previewLoading.value) return;
+  previewLoading.value = true;
+  previewError.value = "";
+  try {
+    const res = await ticketWalletApi.list({ skip: 0, limit: 6 });
+    localPreview.value = Array.isArray(res?.items)
+      ? res.items
+      : Array.isArray(res)
+        ? res
+        : [];
+    previewFetchedAt = Date.now();
+    syncedTicketsRev = targetRev;
+  } catch {
+    previewError.value = "票据加载失败，请重试";
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+watch(
+  () => [store.revision, revisionStore.revisions.tickets] as const,
+  () => {
+    previewFetchedAt = 0;
+  },
+);
+
+onMounted(() => void loadPreview());
+onActivated(() => void loadPreview());
 </script>
 <style scoped>
-:deep(.ticket-preview-strip) { display: flex; gap: var(--album-cover-gap, 8px); overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: none; padding: 2px 2px 2px; }
-:deep(.ticket-preview-strip)::-webkit-scrollbar { display: none; }
-.ticket-preview-cover { flex: 0 0 calc((100% - (var(--album-cover-columns, 3) - 1) * var(--album-cover-gap, 8px)) / var(--album-cover-columns, 3)); min-width: 0; scroll-snap-align: start; }
-.ticket-preview-image { width: 100%; height: auto; aspect-ratio: 1; border-radius: 12px; }
+:deep(.ticket-preview-strip) {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  padding: 4px 2px 8px;
+}
+:deep(.ticket-preview-strip)::-webkit-scrollbar {
+  display: none;
+}
+.ticket-preview-item {
+  flex: 0 0 min(84vw, 310px);
+  min-width: 0;
+  scroll-snap-align: start;
+}
 </style>

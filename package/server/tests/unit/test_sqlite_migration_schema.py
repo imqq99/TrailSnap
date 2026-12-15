@@ -44,9 +44,19 @@ def test_frozen_sqlite_migrations_match_current_metadata(tmp_path, monkeypatch):
     command.upgrade(config, "head")
 
     engine = create_engine(database_url)
+    expected_engine = create_engine("sqlite://")
+    Base.metadata.create_all(expected_engine)
     try:
         schema = inspect(engine)
-        actual_tables = set(schema.get_table_names()) - {"alembic_version"}
+        expected_schema = inspect(expected_engine)
+        raw_tables = set(schema.get_table_names())
+        assert "ocr_fts" in raw_tables
+        actual_tables = {
+            t
+            for t in raw_tables
+            if t not in {"alembic_version", "sqlite_sequence", "ocr_fts"}
+            and not t.startswith("ocr_fts_")
+        }
         expected_tables = set(Base.metadata.tables)
         assert actual_tables == expected_tables
 
@@ -55,13 +65,21 @@ def test_frozen_sqlite_migrations_match_current_metadata(tmp_path, monkeypatch):
             assert actual_columns == set(table.columns.keys()), table_name
 
             actual_indexes = {index["name"] for index in schema.get_indexes(table_name)}
-            expected_indexes = {index.name for index in table.indexes}
+            expected_indexes = {index["name"] for index in expected_schema.get_indexes(table_name)}
             assert actual_indexes == expected_indexes, table_name
 
         with engine.connect() as connection:
+            triggers = {
+                row[0]
+                for row in connection.execute(
+                    text("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                ).fetchall()
+            }
+            assert {"ocr_results_ai", "ocr_results_ad", "ocr_results_au"}.issubset(triggers)
             database_revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             assert database_revision == ScriptDirectory.from_config(config).get_current_head()
     finally:
+        expected_engine.dispose()
         engine.dispose()
 
 

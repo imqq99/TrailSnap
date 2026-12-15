@@ -17,15 +17,23 @@ export interface TicketMap {
   features: MapFeature[];
 }
 
+let cachedStationsPromise: Promise<Map<string, string>> | null = null;
+let cachedMapData: TicketMap | null = null;
+
 export const ticketStatisticsApi = {
   async map(signal?: AbortSignal) {
-    return (
+    if (cachedMapData) return cachedMapData;
+    const data = (
       await request.get<TicketMap>("/api/medias/geojson", {
         params: { level: "city" },
         signal,
         silentError: true,
       })
     ).data;
+    if (data?.features?.length) {
+      cachedMapData = data;
+    }
+    return data;
   },
   async stationCities() {
     const cities = new Map<string, string>();
@@ -44,5 +52,14 @@ export const ticketStatisticsApi = {
       if (count >= data.total) break;
     }
     return cities;
+  },
+  stationCitiesCached() {
+    if (!cachedStationsPromise) {
+      cachedStationsPromise = this.stationCities().catch((err) => {
+        cachedStationsPromise = null;
+        throw err;
+      });
+    }
+    return cachedStationsPromise;
   },
 };

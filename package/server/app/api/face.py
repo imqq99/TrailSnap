@@ -146,12 +146,29 @@ def get_person_timeline_year(id: UUID, year: int, with_id: Optional[UUID] = None
 @router.get("/identities/{id}/timeline/hidden", response_model=BaseResponse[list[dict]])
 def list_person_timeline_hides(id: UUID, with_id: Optional[UUID] = None,
                                db: Session = Depends(get_db), current_user: User = Depends(deps.get_current_user)):
+    import bisect
+
     first, second, _ = _timeline_scope(db, current_user, id, with_id)
     rows = db.query(PersonTimelineHide).filter_by(owner_id=current_user.id, person_a_id=first, person_b_id=second).order_by(PersonTimelineHide.start_at.desc()).all()
-    photos = person_timeline.photo_query(db, current_user.id, first, second, include_hidden=True)
+    if not rows:
+        return BaseResponse.success([])
+    base_q = person_timeline.photo_query(db, current_user.id, first, second, include_hidden=True)
+    if len(rows) == 1:
+        row = rows[0]
+        return BaseResponse.success([{
+            "id": str(row.id),
+            "start_at": row.start_at.isoformat(),
+            "end_at": row.end_at.isoformat(),
+            "photo_count": base_q.filter(Photo.photo_time >= row.start_at, Photo.photo_time < row.end_at).count(),
+        }])
+    photo_times = sorted(
+        t
+        for (t,) in base_q.with_entities(Photo.photo_time).all()
+        if t is not None
+    )
     return BaseResponse.success([{
         "id": str(row.id), "start_at": row.start_at.isoformat(), "end_at": row.end_at.isoformat(),
-        "photo_count": photos.filter(Photo.photo_time >= row.start_at, Photo.photo_time < row.end_at).count(),
+        "photo_count": bisect.bisect_left(photo_times, row.end_at) - bisect.bisect_left(photo_times, row.start_at),
     } for row in rows])
 
 
@@ -365,16 +382,38 @@ def list_identities(
     include_named_below_threshold = min_photos is None
     if min_photos is None:
         min_photos = config_manager.get_user_config(current_user.id, db).ai.face_recognition_min_photos
-    data = crud_face.get_identities_with_details(
+    from app.core.read_cache import cached_read
+
+    types_key = tuple(sorted(types or []))
+    data = cached_read(
         db,
-        skip=skip,
-        limit=limit,
-        min_photos=min_photos,
-        visibility_types=types,
-        owner_id=current_user.id,
-        include_named_below_threshold=include_named_below_threshold,
+        ("faces_identities", str(current_user.id), skip, limit, min_photos, include_named_below_threshold, types_key),
+        lambda: crud_face.get_identities_with_details(
+            db,
+            skip=skip,
+            limit=limit,
+            min_photos=min_photos,
+            visibility_types=types,
+            owner_id=current_user.id,
+            include_named_below_threshold=include_named_below_threshold,
+        ),
+        ttl_seconds=60.0,
+        namespace="faces",
     )
     return BaseResponse(code=200, msg="获取成功", data=data)
+
+
+@router.get("/identities/{id}", response_model=BaseResponse[FaceIdentitySchema], summary="获取单个人物详情", description="获取指定人物的名称、标签、活跃照片计数与封面信息（含隐藏人物）")
+def get_identity_detail(
+    id: UUID = Path(..., description="人物ID"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """获取单个人物详情，避免详情页与编辑弹窗拉取全量人物列表。"""
+    identity = crud_face.get_identity_with_details(db, id, owner_id=current_user.id)
+    if not identity:
+        raise HTTPException(status_code=404, detail="Identity not found")
+    return BaseResponse.success(identity)
 
 
 @router.get("/identities/{id}/photos",response_model=BaseResponse[List[app.schemas.photo.Photo]] ,summary="获取人物照片列表", description="获取指定人物下的所有照片")
@@ -404,7 +443,15 @@ def list_group_albums(
     """
     if min_photos is None:
         min_photos = config_manager.get_user_config(current_user.id, db).ai.face_recognition_min_photos
-    data = crud_face.get_group_albums(db, min_photos=min_photos, owner_id=current_user.id)
+    from app.core.read_cache import cached_read
+
+    data = cached_read(
+        db,
+        ("faces_group_albums", str(current_user.id), min_photos),
+        lambda: crud_face.get_group_albums(db, min_photos=min_photos, owner_id=current_user.id),
+        ttl_seconds=60.0,
+        namespace="faces",
+    )
     return BaseResponse(code=200, msg="获取成功", data=data)
 
 

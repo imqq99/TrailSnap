@@ -24,7 +24,11 @@ from sqlalchemy import func
 import app.crud.photo
 from app.core.config_manager import config_manager
 from app.crud.photo import save_and_create_photo
-from app.crud.photo_paths import under_directory
+from app.crud.photo_paths import (
+    bucket_folder_children_indexed,
+    count_root_photos_indexed,
+    under_directory,
+)
 from app.dependencies import get_db, BaseResponse
 from app.crud import album as crud_album
 from app.crud import face as crud_face
@@ -351,10 +355,21 @@ def read_all_photos(
 
 
 def _serialize_photo_timeline(photo, time_field: str) -> dict:
-    payload = schemas.Photo.model_validate(photo, from_attributes=True).model_dump(exclude={"photo_time", "upload_time"})
-    payload["time"] = photo.upload_time if time_field == "upload_time" else photo.photo_time
-    payload["has_photo_time"] = photo.photo_time is not None
-    return payload
+    return {
+        "id": photo.id,
+        "owner_id": photo.owner_id,
+        "file_type": photo.file_type,
+        "size": photo.size,
+        "width": photo.width,
+        "height": photo.height,
+        "duration": photo.duration,
+        "filename": photo.filename,
+        "panorama_projection": photo.panorama_projection,
+        "panorama_metadata": photo.panorama_metadata,
+        "panorama_override": photo.panorama_override,
+        "time": photo.upload_time if time_field == "upload_time" else photo.photo_time,
+        "has_photo_time": photo.photo_time is not None,
+    }
 
 @router.get("/folders", response_model=BaseResponse[Dict[str, Any]])
 def read_photo_folders(
@@ -382,17 +397,47 @@ def read_photo_folders(
     breadcrumb = []
 
     if not parent_path:
-        for r in roots:
+        from app.crud.photo_paths import stored_prefixes
+
+        root_entries = []
+        unindexed_prefixes = []
+        for idx_r, r in enumerate(roots):
             name = get_root_label(r)
             norm_r = _normalize(r)
+            count = count_root_photos_indexed(db, current_user.id, norm_r)
+            if count is None:
+                pfxs = tuple(stored_prefixes(norm_r))
+                unindexed_prefixes.append((idx_r, pfxs))
+            root_entries.append([name, norm_r, count])
 
-            # 计算该根目录下所有照片的总数
-            count = db.query(func.count(Photo.id)).filter(
-                Photo.owner_id == current_user.id,
-                Photo.is_deleted == False,
-                under_directory(norm_r)
-            ).scalar()
-            
+        if unindexed_prefixes:
+            if isinstance(db, Session):
+                # Single pass over file_path instead of N full-table REPLACE(...) LIKE scans.
+                fallback_counts = {idx_r: 0 for idx_r, _ in unindexed_prefixes}
+                all_fps = (
+                    db.query(Photo._file_path)
+                    .filter(Photo.owner_id == current_user.id, Photo.is_deleted == False)
+                    .all()
+                )
+                for (fp,) in all_fps:
+                    if not fp:
+                        continue
+                    nfp = fp.replace("\\", "/")
+                    for idx_r, pfxs in unindexed_prefixes:
+                        if nfp.startswith(pfxs):
+                            fallback_counts[idx_r] += 1
+                for idx_r, cnt_val in fallback_counts.items():
+                    root_entries[idx_r][2] = cnt_val
+            else:
+                for idx_r, _ in unindexed_prefixes:
+                    norm_r = root_entries[idx_r][1]
+                    root_entries[idx_r][2] = db.query(func.count(Photo.id)).filter(
+                        Photo.owner_id == current_user.id,
+                        Photo.is_deleted == False,
+                        under_directory(norm_r),
+                    ).scalar()
+
+        for name, norm_r, count in root_entries:
             has_children = False
             if os.path.exists(norm_r) and os.path.isdir(norm_r):
                 try:
@@ -402,11 +447,11 @@ def read_photo_folders(
                             break
                 except Exception:
                     pass
-                    
+
             children.append({
                 "name": name,
                 "path": name,
-                "count": count,
+                "count": count or 0,
                 "has_children": has_children
             })
             
@@ -426,33 +471,37 @@ def read_photo_folders(
             abs_dir = _normalize(os.path.join(norm_r, remainder)) if remainder else norm_r
 
             if os.path.exists(abs_dir) and os.path.isdir(abs_dir):
-                # 一次性取出 abs_dir 子树下所有照片的 file_path，在 Python 里按
-                # 「直属 / 各一级子目录」分桶统计，避免每个子目录各跑一次 count 查询。
-                abs_dir_norm = _normalize(abs_dir)
-                subtree_rows = db.query(Photo.file_path).filter(
-                    Photo.owner_id == current_user.id,
-                    Photo.is_deleted == False,
-                    under_directory(abs_dir)
-                ).all()
+                indexed_buckets = bucket_folder_children_indexed(db, current_user.id, norm_r, remainder)
+                if indexed_buckets is not None:
+                    own_count, child_counts = indexed_buckets
+                else:
+                    # 一次性取出 abs_dir 子树下所有照片的 file_path，在 Python 里按
+                    # 「直属 / 各一级子目录」分桶统计，避免每个子目录各跑一次 count 查询。
+                    abs_dir_norm = _normalize(abs_dir)
+                    subtree_rows = db.query(Photo.file_path).filter(
+                        Photo.owner_id == current_user.id,
+                        Photo.is_deleted == False,
+                        under_directory(abs_dir)
+                    ).all()
 
-                own_count = 0
-                child_counts = {}  # 一级子目录名 -> 该子树照片总数
-                for fp, in subtree_rows:
-                    if not fp:
-                        continue
-                    norm_fp = _normalize(fp)
-                    if norm_fp == abs_dir_norm:
-                        own_count += 1
-                        continue
-                    if not norm_fp.startswith(abs_dir_norm + "/"):
-                        continue
-                    remainder = norm_fp[len(abs_dir_norm) + 1:]
-                    first_sep = remainder.find("/")
-                    if first_sep == -1:
-                        own_count += 1
-                    else:
-                        child_name = remainder[:first_sep]
-                        child_counts[child_name] = child_counts.get(child_name, 0) + 1
+                    own_count = 0
+                    child_counts = {}  # 一级子目录名 -> 该子树照片总数
+                    for fp, in subtree_rows:
+                        if not fp:
+                            continue
+                        norm_fp = _normalize(fp)
+                        if norm_fp == abs_dir_norm:
+                            own_count += 1
+                            continue
+                        if not norm_fp.startswith(abs_dir_norm + "/"):
+                            continue
+                        rem_fp = norm_fp[len(abs_dir_norm) + 1:]
+                        first_sep = rem_fp.find("/")
+                        if first_sep == -1:
+                            own_count += 1
+                        else:
+                            child_name = rem_fp[:first_sep]
+                            child_counts[child_name] = child_counts.get(child_name, 0) + 1
 
                 try:
                     for item in os.listdir(abs_dir):
@@ -546,7 +595,8 @@ def read_all_photos_with_detail(
         lat_min=lat_min, lat_max=lat_max, lng_min=lng_min, lng_max=lng_max,
         radius=radius, center_lat=center_lat, center_lng=center_lng,
         order_by=order_by,
-        ids=ids, user_id=current_user.id
+        ids=ids, user_id=current_user.id,
+        eager_detail=True,
     )
     logging.info(f"read_all_photos time: {time.time() - st_time}")
     return photos
@@ -862,19 +912,30 @@ def get_on_this_day_photos(
         day = day or now.day
         year = year or now.year
 
-    photos = app.crud.photo.get_on_this_day_photos(db, user_id=current_user.id, month=month, day=day, year=year, limit=limit)
+    from app.core.read_cache import cached_read
 
-    # 演示模式：时间匹配不足时，用随机照片补足到 limit，确保「那年今日」不为空
-    from app.middleware.demo_mode import DEMO_MODE
-    if DEMO_MODE and len(photos) < limit:
-        existing_ids = {p.id for p in photos}
-        need = limit - len(photos)
-        random_photos = app.crud.photo.get_random_photos(db, user_id=current_user.id, limit=need + 10)
-        for p in random_photos:
-            if len(photos) >= limit:
-                break
-            if p.id not in existing_ids:
-                photos.append(p)
-                existing_ids.add(p.id)
+    def _build_on_this_day():
+        photos = app.crud.photo.get_on_this_day_photos(db, user_id=current_user.id, month=month, day=day, year=year, limit=limit)
 
-    return photos
+        # 演示模式：时间匹配不足时，用随机照片补足到 limit，确保「那年今日」不为空
+        from app.middleware.demo_mode import DEMO_MODE
+        if DEMO_MODE and len(photos) < limit:
+            existing_ids = {p.id for p in photos}
+            need = limit - len(photos)
+            random_photos = app.crud.photo.get_random_photos(db, user_id=current_user.id, limit=need + 10)
+            for p in random_photos:
+                if len(photos) >= limit:
+                    break
+                if p.id not in existing_ids:
+                    photos.append(p)
+                    existing_ids.add(p.id)
+
+        return [PhotoDetail.model_validate(p) for p in photos] if isinstance(db, Session) else photos
+
+    return cached_read(
+        db,
+        ("photos_on_this_day", str(current_user.id), year, month, day, limit),
+        _build_on_this_day,
+        ttl_seconds=300.0,
+        namespace="photos",
+    )

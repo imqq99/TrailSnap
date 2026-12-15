@@ -8,6 +8,8 @@ export const useTicketWalletStore = defineStore("ticket-wallet", () => {
   const loading = ref(false);
   const error = ref("");
   const revision = ref(0);
+  const hasLoaded = ref(false);
+  const stale = ref(false);
   const stats = ref<
     Record<string, { distance_km: number; duration_minutes: number }>
   >({});
@@ -35,19 +37,43 @@ export const useTicketWalletStore = defineStore("ticket-wallet", () => {
       loading.value = true;
       error.value = "";
       try {
-        const all: WalletTicket[] = [];
-        let total = 0;
-        do {
-          const page = await ticketWalletApi.list({
-            skip: all.length,
-            limit: 1000,
-          });
+        const pageSize = 1000;
+        const firstPage = await ticketWalletApi.list({
+          skip: 0,
+          limit: pageSize,
+        });
+        if (current !== generation) return;
+        const firstItems = Array.isArray(firstPage?.items)
+          ? firstPage.items
+          : Array.isArray(firstPage)
+            ? firstPage
+            : [];
+        const all: WalletTicket[] = [...firstItems];
+        const total =
+          typeof firstPage?.total === "number" ? firstPage.total : all.length;
+        if (firstItems.length > 0 && all.length < total) {
+          const offsets: number[] = [];
+          for (let skip = all.length; skip < total; skip += pageSize) {
+            offsets.push(skip);
+          }
+          const restPages = await Promise.all(
+            offsets.map((skip) =>
+              ticketWalletApi.list({ skip, limit: pageSize }),
+            ),
+          );
           if (current !== generation) return;
-          all.push(...page.items);
-          total = page.total;
-          if (!page.items.length) break;
-        } while (all.length < total);
+          for (const page of restPages) {
+            const pageItems = Array.isArray(page?.items)
+              ? page.items
+              : Array.isArray(page)
+                ? page
+                : [];
+            all.push(...pageItems);
+          }
+        }
         items.value = all;
+        hasLoaded.value = true;
+        stale.value = false;
         void loadStats(all, current);
       } catch {
         if (current === generation) error.value = "票据加载失败，请重试";
@@ -79,6 +105,8 @@ export const useTicketWalletStore = defineStore("ticket-wallet", () => {
     stats.value = {};
     loading.value = false;
     error.value = "";
+    hasLoaded.value = false;
+    stale.value = false;
     browse.value.filters = {
       type: "all",
       start: "",
@@ -93,7 +121,16 @@ export const useTicketWalletStore = defineStore("ticket-wallet", () => {
     browse.value.visibleLimit = 50;
     scrollPositions.clear();
   }
+  function invalidate() {
+    stale.value = true;
+    revision.value++;
+  }
+  async function ensureLoaded() {
+    if (hasLoaded.value && !stale.value && !error.value) return;
+    await fetch();
+  }
   async function changed() {
+    stale.value = true;
     revision.value++;
     if (pending) await pending;
     await fetch();
@@ -103,10 +140,14 @@ export const useTicketWalletStore = defineStore("ticket-wallet", () => {
     loading,
     error,
     revision,
+    hasLoaded,
+    stale,
     stats,
     browse,
     scrollPositions,
     fetch,
+    ensureLoaded,
+    invalidate,
     changed,
     reset,
   };

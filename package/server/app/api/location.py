@@ -41,7 +41,14 @@ def get_footprint(
     current_user: User = Depends(deps.get_current_user),
 ):
     try:
-        data = footprint_crud.get_footprint(db, current_user.id, year, bbox, max_points)
+        from app.core.read_cache import cached_read
+        data = cached_read(
+            db,
+            ("locations_footprint", str(current_user.id), year, bbox, max_points),
+            lambda: footprint_crud.get_footprint(db, current_user.id, year, bbox, max_points),
+            ttl_seconds=60.0,
+            namespace="location",
+        )
         return BaseResponse.success(data=data)
     except ValueError as exc:
         return BaseResponse.fail(code=422, msg=str(exc))
@@ -78,11 +85,19 @@ def get_years(db: Session = Depends(get_db), current_user: User = Depends(deps.g
     """
     获取包含有效地理位置信息的照片拍摄年份。
     """
-    return crud.get_location_years(db, current_user.id)
+    from app.core.read_cache import cached_read
+    return cached_read(
+        db,
+        ("locations_years", str(current_user.id)),
+        lambda: crud.get_location_years(db, current_user.id),
+        ttl_seconds=60.0,
+        owner_id=current_user.id,
+        namespace="location",
+    )
 
 @router.get("", response_model=List[schemas.Location], summary="获取位置列表")
 def get_locations(
-    level: str = Query('city', regex='^(city|province|district|scene)$', description="分组级别：city 或 province 或 district 或 scene"),
+    level: str = Query('city', regex='^(country|city|province|district|scene)$', description="分组级别：country 或 city 或 province 或 district 或 scene"),
     start_date: str = Query(None, description="开始日期"),
     end_date: str = Query(None, description="结束日期"),
     skip: int = 0,
@@ -93,11 +108,19 @@ def get_locations(
     """
     获取按城市或省份分组的位置列表，包含每个位置的封面照片和照片数量。
     """
-    return crud.get_locations(db, current_user.id, level, skip, limit, start_date, end_date)
+    from app.core.read_cache import cached_read
+    return cached_read(
+        db,
+        ("locations_list", str(current_user.id), level, skip, limit, start_date, end_date),
+        lambda: crud.get_locations(db, current_user.id, level, skip, limit, start_date, end_date),
+        ttl_seconds=60.0,
+        owner_id=current_user.id,
+        namespace="location",
+    )
 
 @router.get("/distribution", response_model=List[schemas.LocationBase], summary="获取位置分布数据")
 def get_location_distribution(
-    level: str = Query('city', regex='^(city|province|district|scene)$', description="分组级别：city 或 province 或 district 或 scene"),
+    level: str = Query('city', regex='^(country|city|province|district|scene)$', description="分组级别：country 或 city 或 province 或 district 或 scene"),
     start_date: str = Query(None, description="开始日期"),
     end_date: str = Query(None, description="结束日期"),
     db: Session = Depends(get_db),
@@ -113,13 +136,20 @@ def get_location_statistics(db: Session = Depends(get_db), current_user: User = 
     """
     获取位置统计数据（省份、城市、区县数量等）。
     """
-    return crud.get_location_statistics(db, current_user.id)
+    from app.core.read_cache import cached_read
+    return cached_read(
+        db,
+        ("locations_statistics", str(current_user.id)),
+        lambda: crud.get_location_statistics(db, current_user.id),
+        ttl_seconds=60.0,
+        namespace="location",
+    )
 
 from app.schemas.metadata import PhotoDetail
 
 @router.get("/timeline", response_model=schemas.TimelineResponse, summary="获取足迹时间轴照片")
 def get_timeline_photos(
-    level: str = Query('city', regex='^(city|province|district|scene)$', description="分组级别：city 或 province 或 district 或 scene"),
+    level: str = Query('city', regex='^(country|city|province|district|scene)$', description="分组级别：country 或 city 或 province 或 district 或 scene"),
     skip: int = 0,
     limit: int = 100,
     start_date: str = Query(None, description="开始日期"),
@@ -130,7 +160,14 @@ def get_timeline_photos(
     """
     获取足迹时间轴节点（按天和行程聚合），按拍摄时间倒序排列。
     """
-    return crud.get_timeline_nodes(db, current_user.id, level, skip, limit, start_date, end_date)
+    from app.core.read_cache import cached_read
+    return cached_read(
+        db,
+        ("locations_timeline", str(current_user.id), level, skip, limit, start_date, end_date),
+        lambda: crud.get_timeline_nodes(db, current_user.id, level, skip, limit, start_date, end_date),
+        ttl_seconds=60.0,
+        namespace="location",
+    )
 
 @router.get("/trajectory", response_model=BaseResponse[schemas.TrajectoryResponse], summary="获取旅行 GPS 轨迹")
 def get_trajectory(
@@ -224,7 +261,20 @@ def get_scenes_list(
     """
     获取所有景区详细信息（包含多边形坐标）。
     """
-    return BaseResponse.success(data=scene_crud.get_scenes(db, skip, limit, start_date, end_date, owner_id=current_user.id))
+    from app.core.read_cache import cached_read
+    from app.db.models.scene import Scene as SceneModel
+
+    data = cached_read(
+        db,
+        ("locations_scenes_list", str(current_user.id), skip, limit, start_date, end_date),
+        lambda: [
+            scene_schemas.Scene.model_validate(s) if isinstance(s, SceneModel) else s
+            for s in scene_crud.get_scenes(db, skip, limit, start_date, end_date, owner_id=current_user.id)
+        ],
+        ttl_seconds=60.0,
+        namespace="location",
+    )
+    return BaseResponse.success(data=data)
 
 @router.get("/scenes/{scene_id}", response_model=BaseResponse[scene_schemas.Scene], summary="获取景区详情")
 def get_scene_details(
@@ -278,7 +328,7 @@ def delete_scene(
 @router.get("/{name}/photos", response_model=List[Photo], summary="获取位置照片列表")
 def get_location_photos(
     name: str = Path(..., description="位置名称"),
-    level: str = Query('city', regex='^(city|province|district|scene)$', description="分组级别：city 或 province 或 district 或 scene"),
+    level: str = Query('city', regex='^(country|city|province|district|scene)$', description="分组级别：country 或 city 或 province 或 district 或 scene"),
     scene_id: Optional[UUID] = Query(None, description="景区 ID；景区详情优先按 ID 查询"),
     place_key: Optional[str] = Query(None, max_length=2000, description="关联探索的精确行政区标识"),
     start_date: str = Query(None, description="开始日期"),

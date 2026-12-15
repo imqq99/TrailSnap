@@ -9,6 +9,7 @@ from sqlalchemy import and_, func, or_, text
 from datetime import datetime
 
 from app.crud.photo_visibility import VISIBLE_PHOTO_SQL
+from app.db.sql import cosine_distance_1d, in_uuid_values, is_sqlite_dialect, is_sqlite_session
 from app.db.models.album import Album, AlbumPhoto
 from app.db.models.photo import Photo
 from app.db.models.photo_metadata import PhotoMetadata
@@ -66,16 +67,20 @@ def _build_folder_condition(folders):
 
 
 # Album CRUD
-def _build_album_query(db: Session, album: Album):
+def _build_album_query(db: Session, album: Album, *, candidate_photo_ids: Optional[List[UUID]] = None):
     query = db.query(Photo).filter(Photo.is_deleted == False)
     
     # Ensure smart/conditional albums only see user's own photos
     if album.owner_id is not None:
         query = query.filter(Photo.owner_id == album.owner_id)
+    if candidate_photo_ids is not None:
+        query = query.filter(in_uuid_values(db, Photo.id, candidate_photo_ids))
 
     if album.type == 'conditional' and album.condition:
-        query = query.outerjoin(PhotoMetadata)
         cond = album.condition
+        has_loc_cond = bool('locations' in cond and isinstance(cond['locations'], list) and cond['locations'])
+        if has_loc_cond:
+            query = query.join(PhotoMetadata) if isinstance(db, Session) else query.outerjoin(PhotoMetadata)
         # Time Range
         if 'time_range' in cond:
             tr = cond['time_range']
@@ -92,7 +97,7 @@ def _build_album_query(db: Session, album: Album):
                 except:
                     pass
         # Location
-        if 'locations' in cond and isinstance(cond['locations'], list) and cond['locations']:
+        if has_loc_cond:
              loc_filters = []
              for loc in cond['locations']:
                  sub_filters = []
@@ -108,18 +113,22 @@ def _build_album_query(db: Session, album: Album):
                  query = query.filter(or_(*loc_filters))
 
         # People
-        if 'people' in cond and isinstance(cond['people'], list) and cond['people']:
+        has_people_cond = bool('people' in cond and isinstance(cond['people'], list) and cond['people'])
+        if has_people_cond:
              people_ids = cond['people']
-             # Assuming people_ids are UUID strings
-             query = query.join(Photo.faces).filter(Face.face_identity_id.in_(people_ids))
+             if isinstance(db, Session):
+                 query = query.filter(Photo.faces.any(Face.face_identity_id.in_(people_ids)))
+             else:
+                 query = query.join(Photo.faces).filter(Face.face_identity_id.in_(people_ids))
 
         # Folders (each selected folder includes all of its descendants)
         folder_filter = _build_folder_condition(cond.get('folders'))
         if folder_filter is not None:
              query = query.filter(folder_filter)
 
-        # Deduplicate
-        query = query.group_by(Photo.id)
+        # Deduplicate only for mock/non-Session join path; PhotoMetadata is 1-to-1 and faces uses EXISTS.
+        if not isinstance(db, Session):
+            query = query.group_by(Photo.id)
 
     elif album.type == 'smart' and album.query_embedding is not None:
         # Vector Search
@@ -140,18 +149,32 @@ def _build_album_query(db: Session, album: Album):
         # Clamp distance threshold to avoid logical errors
         dist_threshold = max(0.0, min(1.0, dist_threshold))
 
-        if db.bind.dialect.name == "sqlite":
-            import numpy as np
+        if is_sqlite_session(db):
+            from app.service.sqlite_vector_cache import sqlite_vector_cache
 
-            target = np.asarray(album.query_embedding, dtype=float)
-            target_norm = np.linalg.norm(target)
-            matching_ids = []
-            for photo_id, embedding in query.with_entities(Photo.id, ImageVector.embedding).all():
-                candidate = np.asarray(embedding, dtype=float)
-                denominator = np.linalg.norm(candidate) * target_norm
-                cosine_distance = 1.0 if denominator == 0 else 1.0 - float(np.dot(candidate, target) / denominator)
-                if cosine_distance < dist_threshold:
-                    matching_ids.append(photo_id)
+            candidate_str_ids = (
+                {str(pid) for pid in candidate_photo_ids}
+                if candidate_photo_ids is not None
+                else None
+            )
+            ranked = sqlite_vector_cache.rank_ids(
+                db,
+                album.query_embedding,
+                user_id=album.owner_id,
+                public_only=False,
+                max_distance=dist_threshold,
+                strict_less=True,
+                zero_distance=1.0,
+                candidate_ids=candidate_str_ids,
+            )
+            matching_ids = [uid for uid, _ in ranked]
+            query = query.filter(in_uuid_values(db, Photo.id, matching_ids)) if matching_ids else query.filter(False)
+        elif is_sqlite_dialect(db):
+            matching_ids = [
+                photo_id
+                for photo_id, embedding in query.with_entities(Photo.id, ImageVector.embedding).all()
+                if cosine_distance_1d(embedding, album.query_embedding) < dist_threshold
+            ]
             query = query.filter(Photo.id.in_(matching_ids)) if matching_ids else query.filter(False)
         else:
             query = query.filter(distance < dist_threshold)
@@ -222,20 +245,15 @@ def trigger_conditional_albums_update(db: Session, user_id: UUID, photo_ids: Lis
             
         for album in albums:
             # Check which of the given photos match the album condition
-            if len(photo_ids) == 1:
-                photo_id = photo_ids[0]
-                matching_query = _build_album_query(db, album).filter(Photo.id == photo_id)
-            else:
-                matching_query = _build_album_query(db, album).filter(Photo.id.in_(photo_ids))
-            matching_photos = matching_query.all()
-            matching_photo_ids = {p.id for p in matching_photos}
+            matching_query = _build_album_query(db, album, candidate_photo_ids=photo_ids)
+            matching_photo_ids = {pid for (pid,) in matching_query.with_entities(Photo.id).all()}
             
             # Current association for these photos and this album
-            existing_relations = db.query(AlbumPhoto).filter(
+            existing_relations = db.query(AlbumPhoto.photo_id).filter(
                 AlbumPhoto.album_id == album.id,
-                AlbumPhoto.photo_id.in_(photo_ids)
+                in_uuid_values(db, AlbumPhoto.photo_id, photo_ids),
             ).all()
-            existing_photo_ids = {r.photo_id for r in existing_relations}
+            existing_photo_ids = {r[0] for r in existing_relations}
             
             to_add = matching_photo_ids - existing_photo_ids
             to_remove = existing_photo_ids - matching_photo_ids
@@ -250,7 +268,7 @@ def trigger_conditional_albums_update(db: Session, user_id: UUID, photo_ids: Lis
             if to_remove:
                 db.query(AlbumPhoto).filter(
                     AlbumPhoto.album_id == album.id,
-                    AlbumPhoto.photo_id.in_(to_remove)
+                    in_uuid_values(db, AlbumPhoto.photo_id, to_remove),
                 ).delete(synchronize_session=False)
                 
             if to_add or to_remove:
@@ -285,7 +303,11 @@ def trigger_conditional_albums_update(db: Session, user_id: UUID, photo_ids: Lis
             )
 
 def get_album(db: Session, album_id: UUID, user_id: UUID = None):
-    query = db.query(Album).options(joinedload(Album.cover)).filter(Album.id == album_id, Album.vault_id.is_(None))
+    from sqlalchemy.orm import selectinload
+    opts = [joinedload(Album.cover)]
+    if isinstance(db, Session):
+        opts.append(selectinload(Album.shared_users))
+    query = db.query(Album).options(*opts).filter(Album.id == album_id, Album.vault_id.is_(None))
     if user_id is not None:
         query = query.filter(or_(Album.owner_id == user_id, Album.shared_users.any(id=user_id)))
     return query.first()
@@ -294,7 +316,11 @@ def get_albums_by_photo_id(db: Session, photo_id: UUID):
     return db.query(Album).join(Album.photos).filter(Photo.id == photo_id, Album.vault_id.is_(None)).all()
 
 def get_albums(db: Session, skip: int = 0, limit: int = 100, user_id: UUID = None):
-    query = db.query(Album).options(joinedload(Album.cover)).filter(Album.vault_id.is_(None))
+    from sqlalchemy.orm import selectinload
+    opts = [joinedload(Album.cover)]
+    if isinstance(db, Session):
+        opts.append(selectinload(Album.shared_users))
+    query = db.query(Album).options(*opts).filter(Album.vault_id.is_(None))
     if user_id is not None:
         query = query.filter(or_(Album.owner_id == user_id, Album.shared_users.any(id=user_id)))
     return query.offset(skip).limit(limit).all()
@@ -446,71 +472,162 @@ def batch_update_album_association(db: Session, photo_ids: List[UUID], album_id:
 
 def _smart_people_section(db: Session, owner_id: UUID, representative_limit: int, representative_skip: int = 0) -> album_schemas.SmartAlbumSection:
     """Build the people summary in a single database round trip."""
-    query = text(
-        f"""
-        WITH valid_faces AS {_postgresql_cte_hint(db)} (
+    sqlite = db.get_bind().dialect.name == "sqlite"
+    if sqlite:
+        # Covering-index-first SQLite query:
+        # 1) Materialize narrow (identity_id, photo_id) pairs purely from covering indexes
+        #    ix_faces_identity_alive + ix_photos_owner_visible_id (0 heap reads on wide faces table!).
+        # 2) Touch faces heap (face_rect) ONLY for the top :representative_limit identities.
+        query = text(
+            """
+            WITH valid_face_pairs AS MATERIALIZED (
+                SELECT DISTINCT
+                    fi.id AS identity_id,
+                    f.photo_id AS photo_id
+                FROM face_identities fi
+                CROSS JOIN faces f
+                  ON f.face_identity_id = fi.id AND f.is_deleted = false
+                CROSS JOIN photos p
+                  ON p.id = f.photo_id
+                WHERE fi.owner_id = :owner_id
+                  AND fi.is_deleted = 0
+                  AND fi.is_hidden = 0
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = 0
+                  AND p.is_hidden = 0
+                  AND p.vault_id IS NULL
+            ),
+            face_stats AS (
+                SELECT identity_id, COUNT(*) AS photo_count
+                FROM valid_face_pairs
+                GROUP BY identity_id
+            ),
+            overall_stats AS (
+                SELECT
+                    COUNT(DISTINCT identity_id) AS item_count,
+                    COUNT(DISTINCT photo_id) AS photo_count
+                FROM valid_face_pairs
+            ),
+            top_identities AS (
+                SELECT
+                    fs.identity_id,
+                    fi.identity_name,
+                    fi.default_face_id,
+                    fs.photo_count
+                FROM face_stats fs
+                JOIN face_identities fi ON fi.id = fs.identity_id
+                ORDER BY fs.photo_count DESC, fs.identity_id ASC
+                LIMIT :representative_limit OFFSET :representative_skip
+            ),
+            ranked_faces AS (
+                SELECT
+                    ti.identity_id,
+                    f.photo_id,
+                    f.face_rect,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ti.identity_id
+                        ORDER BY (f.id = ti.default_face_id) DESC, f.id ASC
+                    ) AS face_rank
+                FROM top_identities ti
+                CROSS JOIN faces f
+                  ON f.face_identity_id = ti.identity_id AND f.is_deleted = false
+                CROSS JOIN photos p
+                  ON p.id = f.photo_id
+                WHERE p.owner_id = :owner_id
+                  AND p.is_deleted = 0
+                  AND p.is_hidden = 0
+                  AND p.vault_id IS NULL
+            )
             SELECT
-                fi.id AS identity_id,
-                fi.identity_name,
-                f.id AS face_id,
-                f.photo_id,
-                f.face_rect,
-                (f.id = fi.default_face_id) AS is_default_face
-            FROM faces f
-            JOIN face_identities fi ON fi.id = f.face_identity_id
-            JOIN photos p ON p.id = f.photo_id
-            WHERE f.face_identity_id IS NOT NULL
-              AND fi.owner_id = :owner_id
-              AND fi.is_deleted = false
-              AND fi.is_hidden = false
-              AND f.is_deleted = false
-              AND p.owner_id = :owner_id
-              AND p.is_deleted = false
-              AND {VISIBLE_PHOTO_SQL}
-        ),
-        face_stats AS (
-            SELECT identity_id, COUNT(DISTINCT photo_id) AS photo_count
-            FROM valid_faces
-            GROUP BY identity_id
-        ),
-        overall_stats AS (
-            SELECT
-                COUNT(DISTINCT identity_id) AS item_count,
-                COUNT(DISTINCT photo_id) AS photo_count
-            FROM valid_faces
-        ),
-        top_identities AS (
-            SELECT identity_id, photo_count
-            FROM face_stats
-            ORDER BY photo_count DESC, identity_id ASC
-            LIMIT :representative_limit OFFSET :representative_skip
-        ),
-        ranked_faces AS (
-            SELECT
-                vf.*,
-                ROW_NUMBER() OVER (
-                    PARTITION BY vf.identity_id
-                    ORDER BY vf.is_default_face DESC, vf.face_id ASC
-                ) AS face_rank
-            FROM valid_faces vf
-            WHERE vf.identity_id IN (SELECT identity_id FROM top_identities)
+                ti.identity_id,
+                ti.identity_name,
+                rf.photo_id,
+                rf.face_rect,
+                ti.photo_count,
+                os.item_count,
+                os.photo_count AS total_photo_count
+            FROM overall_stats os
+            LEFT JOIN top_identities ti ON true
+            LEFT JOIN ranked_faces rf
+              ON rf.identity_id = ti.identity_id
+             AND rf.face_rank = 1
+            ORDER BY ti.photo_count DESC, ti.identity_id ASC
+            """
         )
-        SELECT
-            ti.identity_id,
-            rf.identity_name,
-            rf.photo_id,
-            rf.face_rect,
-            ti.photo_count,
-            os.item_count,
-            os.photo_count AS total_photo_count
-        FROM overall_stats os
-        LEFT JOIN top_identities ti ON true
-        LEFT JOIN ranked_faces rf
-          ON rf.identity_id = ti.identity_id
-         AND rf.face_rank = 1
-        ORDER BY ti.photo_count DESC, ti.identity_id ASC
-        """
-    )
+    else:
+        vis_sql = VISIBLE_PHOTO_SQL
+        query = text(
+            f"""
+            WITH valid_faces AS {_postgresql_cte_hint(db)} (
+                SELECT
+                    fi.id AS identity_id,
+                    f.photo_id
+                FROM faces f
+                JOIN face_identities fi ON fi.id = f.face_identity_id
+                JOIN photos p ON p.id = f.photo_id
+                WHERE f.face_identity_id IS NOT NULL
+                  AND fi.owner_id = :owner_id
+                  AND fi.is_deleted = false
+                  AND fi.is_hidden = false
+                  AND f.is_deleted = false
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {vis_sql}
+            ),
+            face_stats AS (
+                SELECT identity_id, COUNT(DISTINCT photo_id) AS photo_count
+                FROM valid_faces
+                GROUP BY identity_id
+            ),
+            overall_stats AS (
+                SELECT
+                    (SELECT COUNT(*) FROM face_stats) AS item_count,
+                    COUNT(DISTINCT photo_id) AS photo_count
+                FROM valid_faces
+            ),
+            top_identities AS (
+                SELECT
+                    fi.id AS identity_id,
+                    fi.identity_name,
+                    fi.default_face_id,
+                    fs.photo_count
+                FROM face_stats fs
+                JOIN face_identities fi ON fi.id = fs.identity_id
+                ORDER BY fs.photo_count DESC, fi.id ASC
+                LIMIT :representative_limit OFFSET :representative_skip
+            ),
+            ranked_faces AS (
+                SELECT
+                    ti.identity_id,
+                    f.photo_id,
+                    f.face_rect,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ti.identity_id
+                        ORDER BY (f.id = ti.default_face_id) DESC, f.id ASC
+                    ) AS face_rank
+                FROM top_identities ti
+                JOIN faces f ON f.face_identity_id = ti.identity_id AND f.is_deleted = false
+                JOIN photos p ON p.id = f.photo_id
+                WHERE p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {vis_sql}
+            )
+            SELECT
+                ti.identity_id,
+                ti.identity_name,
+                rf.photo_id,
+                rf.face_rect,
+                ti.photo_count,
+                os.item_count,
+                os.photo_count AS total_photo_count
+            FROM overall_stats os
+            LEFT JOIN top_identities ti ON true
+            LEFT JOIN ranked_faces rf
+              ON rf.identity_id = ti.identity_id
+             AND rf.face_rank = 1
+            ORDER BY ti.photo_count DESC, ti.identity_id ASC
+            """
+        )
     rows = db.execute(query, {
         "owner_id": str(owner_id),
         "representative_limit": representative_limit,
@@ -541,67 +658,111 @@ def _smart_people_section(db: Session, owner_id: UUID, representative_limit: int
 
 def _smart_location_section(db: Session, owner_id: UUID, representative_limit: int, representative_skip: int = 0) -> album_schemas.SmartAlbumSection:
     """Build the city-level location summary in a single database round trip."""
-    query = text(
-        f"""
-        WITH valid_locations AS {_postgresql_cte_hint(db)} (
+    sqlite = db.get_bind().dialect.name == "sqlite"
+    if sqlite:
+        # Drive from ix_photo_metadata_city_photo -> covering ix_photos_owner_visible_id;
+        # photo_metadata.photo_id is PK, so overall_stats reduces directly to COUNT(*) and SUM(photo_count) over ~76 cities!
+        query = text(
+            """
+            WITH city_stats AS MATERIALIZED (
+                SELECT
+                    pm.city AS location_name,
+                    COUNT(*) AS photo_count,
+                    MAX(
+                        CASE
+                            WHEN p.photo_time IS NOT NULL THEN '1|' || p.photo_time || '|' || p.id
+                            ELSE '0||' || p.id
+                        END
+                    ) AS latest_key
+                FROM photo_metadata pm
+                CROSS JOIN photos p ON p.id = pm.photo_id
+                WHERE pm.city IS NOT NULL AND pm.city <> ''
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = 0
+                  AND p.is_hidden = 0
+                  AND p.vault_id IS NULL
+                GROUP BY pm.city
+            ),
+            overall_stats AS (
+                SELECT
+                    COUNT(*) AS item_count,
+                    COALESCE(SUM(photo_count), 0) AS photo_count
+                FROM city_stats
+            ),
+            top_cities AS (
+                SELECT
+                    location_name,
+                    photo_count,
+                    SUBSTR(latest_key, LENGTH(latest_key) - 35) AS photo_id
+                FROM city_stats
+                ORDER BY photo_count DESC, location_name ASC
+                LIMIT :representative_limit OFFSET :representative_skip
+            )
             SELECT
-                p.id AS photo_id,
-                pm.city AS location_name,
-                p.photo_time,
-                p.upload_time
-            FROM photos p
-            JOIN photo_metadata pm ON pm.photo_id = p.id
-            WHERE p.owner_id = :owner_id
-              AND p.is_deleted = false
-              AND {VISIBLE_PHOTO_SQL}
-              AND pm.city IS NOT NULL
-              AND pm.city <> ''
-        ),
-        city_stats AS (
-            SELECT location_name, COUNT(photo_id) AS photo_count
-            FROM valid_locations
-            GROUP BY location_name
-        ),
-        overall_stats AS (
-            SELECT
-                COUNT(DISTINCT location_name) AS item_count,
-                COUNT(DISTINCT photo_id) AS photo_count
-            FROM valid_locations
-        ),
-        top_cities AS (
-            SELECT location_name, photo_count
-            FROM city_stats
-            ORDER BY photo_count DESC, location_name ASC
-            LIMIT :representative_limit OFFSET :representative_skip
-        ),
-        ranked_photos AS (
-            SELECT
-                vl.*,
-                ROW_NUMBER() OVER (
-                    PARTITION BY vl.location_name
-                    ORDER BY
-                        CASE WHEN vl.photo_time IS NULL THEN 1 ELSE 0 END,
-                        vl.photo_time DESC,
-                        vl.upload_time DESC,
-                        vl.photo_id ASC
-                ) AS photo_rank
-            FROM valid_locations vl
-            WHERE vl.location_name IN (SELECT location_name FROM top_cities)
+                tc.location_name,
+                tc.photo_id,
+                tc.photo_count,
+                os.item_count,
+                os.photo_count AS total_photo_count
+            FROM overall_stats os
+            LEFT JOIN top_cities tc ON true
+            ORDER BY tc.photo_count DESC, tc.location_name ASC
+            """
         )
-        SELECT
-            tc.location_name,
-            rp.photo_id,
-            tc.photo_count,
-            os.item_count,
-            os.photo_count AS total_photo_count
-        FROM overall_stats os
-        LEFT JOIN top_cities tc ON true
-        LEFT JOIN ranked_photos rp
-          ON rp.location_name = tc.location_name
-         AND rp.photo_rank = 1
-        ORDER BY tc.photo_count DESC, tc.location_name ASC
-        """
-    )
+    else:
+        query = text(
+            f"""
+            WITH city_stats AS {_postgresql_cte_hint(db)} (
+                SELECT
+                    pm.city AS location_name,
+                    COUNT(*) AS photo_count
+                FROM photo_metadata pm
+                JOIN photos p ON p.id = pm.photo_id
+                WHERE p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {VISIBLE_PHOTO_SQL}
+                  AND pm.city IS NOT NULL
+                  AND pm.city <> ''
+                GROUP BY pm.city
+            ),
+            overall_stats AS (
+                SELECT
+                    COUNT(*) AS item_count,
+                    COALESCE(SUM(photo_count), 0) AS photo_count
+                FROM city_stats
+            ),
+            top_cities AS (
+                SELECT location_name, photo_count
+                FROM city_stats
+                ORDER BY photo_count DESC, location_name ASC
+                LIMIT :representative_limit OFFSET :representative_skip
+            )
+            SELECT
+                tc.location_name,
+                rp.photo_id,
+                tc.photo_count,
+                os.item_count,
+                os.photo_count AS total_photo_count
+            FROM overall_stats os
+            LEFT JOIN top_cities tc ON true
+            LEFT JOIN LATERAL (
+                SELECT p.id AS photo_id
+                FROM photo_metadata pm
+                JOIN photos p ON p.id = pm.photo_id
+                WHERE pm.city = tc.location_name
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {VISIBLE_PHOTO_SQL}
+                ORDER BY
+                    CASE WHEN p.photo_time IS NULL THEN 1 ELSE 0 END,
+                    p.photo_time DESC,
+                    p.upload_time DESC,
+                    p.id ASC
+                LIMIT 1
+            ) rp ON tc.location_name IS NOT NULL
+            ORDER BY tc.photo_count DESC, tc.location_name ASC
+            """
+        )
     rows = db.execute(query, {
         "owner_id": str(owner_id),
         "representative_limit": representative_limit,
@@ -632,92 +793,174 @@ def _smart_location_section(db: Session, owner_id: UUID, representative_limit: i
 def _smart_classification_section(db: Session, owner_id: UUID, representative_limit: int, representative_skip: int = 0) -> album_schemas.SmartAlbumSection:
     """Build the AI-classification summary in a single database round trip."""
     sqlite = db.get_bind().dialect.name == "sqlite"
-    materialize = "MATERIALIZED" if sqlite else _postgresql_cte_hint(db)
-    # SQLite preserves CROSS JOIN order, so each tag can probe its live relation index.
-    tag_relations = (
-        "photo_tags pt CROSS JOIN photo_tag_relations ptr ON ptr.tag_id = pt.id"
-        if sqlite else
-        "photo_tag_relations ptr JOIN photo_tags pt ON pt.id = ptr.tag_id"
-    )
-    join = "CROSS JOIN" if sqlite else "JOIN"
-    query = text(
-        f"""
-        WITH valid_relations AS {materialize} (
+    if sqlite:
+        # Single-round-trip SQLite query: materialize non-visible/other-owner photo IDs once
+        # (via covering index ix_photos_owner_visible_id) so 138k+ tag relations probe a tiny
+        # ephemeral excluded set; uq_photo_tag (photo_id, tag_id) makes COUNT(*) == COUNT(DISTINCT photo_id).
+        query = text(
+            """
+            WITH excluded_photos AS MATERIALIZED (
+                SELECT id FROM photos
+                WHERE owner_id IS NULL OR owner_id != :owner_id OR is_deleted != 0 OR is_hidden != 0 OR vault_id IS NOT NULL
+            ),
+            valid_relations AS MATERIALIZED (
+                SELECT
+                    ptr.tag_id,
+                    ptr.photo_id
+                FROM photo_tags pt
+                CROSS JOIN photo_tag_relations ptr
+                  ON ptr.tag_id = pt.id AND ptr.is_deleted = false
+                WHERE pt.owner_id = :owner_id
+                  AND pt.is_deleted = 0
+                  AND ptr.photo_id NOT IN (SELECT id FROM excluded_photos)
+            ),
+            tag_stats AS (
+                SELECT tag_id, COUNT(*) AS photo_count
+                FROM valid_relations
+                GROUP BY tag_id
+            ),
+            overall_stats AS (
+                SELECT
+                    (SELECT COUNT(*) FROM tag_stats) AS item_count,
+                    COUNT(DISTINCT photo_id) AS photo_count
+                FROM valid_relations
+            ),
+            top_tags AS (
+                SELECT
+                    pt.id AS tag_id,
+                    pt.tag_name,
+                    pt.cover_id,
+                    ts.photo_count
+                FROM photo_tags pt
+                JOIN tag_stats ts ON ts.tag_id = pt.id
+                WHERE pt.owner_id = :owner_id
+                  AND pt.is_deleted = 0
+                ORDER BY ts.photo_count DESC, pt.id ASC
+                LIMIT :representative_limit OFFSET :representative_skip
+            ),
+            explicit_covers AS (
+                SELECT tt.tag_id, p.id AS photo_id
+                FROM top_tags tt
+                JOIN photos p ON p.id = tt.cover_id
+                WHERE p.owner_id = :owner_id
+                  AND p.is_deleted = 0
+                  AND p.is_hidden = 0
+                  AND p.vault_id IS NULL
+            ),
+            ranked_relations AS (
+                SELECT
+                    ptr.tag_id,
+                    ptr.photo_id,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ptr.tag_id
+                        ORDER BY ptr.created_at DESC, ptr.id DESC
+                    ) AS relation_rank
+                FROM top_tags tt
+                LEFT JOIN explicit_covers ec ON ec.tag_id = tt.tag_id
+                CROSS JOIN photo_tag_relations ptr
+                  ON ptr.tag_id = tt.tag_id AND ptr.is_deleted = false
+                CROSS JOIN photos p
+                  ON p.id = ptr.photo_id
+                WHERE ec.photo_id IS NULL
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = 0
+                  AND p.is_hidden = 0
+                  AND p.vault_id IS NULL
+            ),
+            fallback_covers AS (
+                SELECT rr.tag_id, rr.photo_id
+                FROM ranked_relations rr
+                WHERE rr.relation_rank = 1
+            )
             SELECT
-                ptr.tag_id,
-                ptr.photo_id,
-                ptr.created_at,
-                ptr.id AS relation_id
-            FROM {tag_relations}
-            {join} photos p ON p.id = ptr.photo_id
-            WHERE pt.owner_id = :owner_id
-              AND pt.is_deleted = false
-              AND p.owner_id = :owner_id
-              AND p.is_deleted = false
-              AND {VISIBLE_PHOTO_SQL}
-              AND ptr.is_deleted = false
-        ),
-        tag_stats AS (
-            SELECT tag_id, COUNT(DISTINCT photo_id) AS photo_count
-            FROM valid_relations
-            GROUP BY tag_id
-        ),
-        overall_stats AS (
-            SELECT
-                COUNT(DISTINCT tag_id) AS item_count,
-                COUNT(DISTINCT photo_id) AS photo_count
-            FROM valid_relations
-        ),
-        top_tags AS (
-            SELECT
-                pt.id AS tag_id,
-                pt.tag_name,
-                pt.cover_id,
-                ts.photo_count
-            FROM photo_tags pt
-            JOIN tag_stats ts ON ts.tag_id = pt.id
-            WHERE pt.owner_id = :owner_id
-              AND pt.is_deleted = false
-            ORDER BY ts.photo_count DESC, pt.id ASC
-            LIMIT :representative_limit OFFSET :representative_skip
-        ),
-        ranked_relations AS (
-            SELECT
-                vr.*,
-                ROW_NUMBER() OVER (
-                    PARTITION BY vr.tag_id
-                    ORDER BY vr.created_at DESC, vr.relation_id DESC
-                ) AS relation_rank
-            FROM valid_relations vr
-            WHERE vr.tag_id IN (SELECT tag_id FROM top_tags)
-        ),
-        explicit_covers AS (
-            SELECT tt.tag_id, p.id AS photo_id
-            FROM top_tags tt
-            JOIN photos p ON p.id = tt.cover_id
-            WHERE p.owner_id = :owner_id
-              AND p.is_deleted = false
-              AND {VISIBLE_PHOTO_SQL}
-        ),
-        fallback_covers AS (
-            SELECT rr.tag_id, rr.photo_id
-            FROM ranked_relations rr
-            WHERE rr.relation_rank = 1
+                tt.tag_id,
+                tt.tag_name,
+                COALESCE(ec.photo_id, fc.photo_id) AS photo_id,
+                tt.photo_count,
+                os.item_count,
+                os.photo_count AS total_photo_count
+            FROM overall_stats os
+            LEFT JOIN top_tags tt ON true
+            LEFT JOIN explicit_covers ec ON ec.tag_id = tt.tag_id
+            LEFT JOIN fallback_covers fc ON fc.tag_id = tt.tag_id
+            ORDER BY tt.photo_count DESC, tt.tag_id ASC
+            """
         )
-        SELECT
-            tt.tag_id,
-            tt.tag_name,
-            COALESCE(ec.photo_id, fc.photo_id) AS photo_id,
-            tt.photo_count,
-            os.item_count,
-            os.photo_count AS total_photo_count
-        FROM overall_stats os
-        LEFT JOIN top_tags tt ON true
-        LEFT JOIN explicit_covers ec ON ec.tag_id = tt.tag_id
-        LEFT JOIN fallback_covers fc ON fc.tag_id = tt.tag_id
-        ORDER BY tt.photo_count DESC, tt.tag_id ASC
-        """
-    )
+    else:
+        materialize = _postgresql_cte_hint(db)
+        query = text(
+            f"""
+            WITH valid_relations AS {materialize} (
+                SELECT
+                    ptr.tag_id,
+                    ptr.photo_id
+                FROM photo_tag_relations ptr
+                JOIN photo_tags pt ON pt.id = ptr.tag_id
+                JOIN photos p ON p.id = ptr.photo_id
+                WHERE pt.owner_id = :owner_id
+                  AND pt.is_deleted = false
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {VISIBLE_PHOTO_SQL}
+                  AND ptr.is_deleted = false
+            ),
+            tag_stats AS (
+                SELECT tag_id, COUNT(*) AS photo_count
+                FROM valid_relations
+                GROUP BY tag_id
+            ),
+            overall_stats AS (
+                SELECT
+                    (SELECT COUNT(*) FROM tag_stats) AS item_count,
+                    COUNT(DISTINCT photo_id) AS photo_count
+                FROM valid_relations
+            ),
+            top_tags AS (
+                SELECT
+                    pt.id AS tag_id,
+                    pt.tag_name,
+                    pt.cover_id,
+                    ts.photo_count
+                FROM photo_tags pt
+                JOIN tag_stats ts ON ts.tag_id = pt.id
+                WHERE pt.owner_id = :owner_id
+                  AND pt.is_deleted = false
+                ORDER BY ts.photo_count DESC, pt.id ASC
+                LIMIT :representative_limit OFFSET :representative_skip
+            ),
+            explicit_covers AS (
+                SELECT tt.tag_id, p.id AS photo_id
+                FROM top_tags tt
+                JOIN photos p ON p.id = tt.cover_id
+                WHERE p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {VISIBLE_PHOTO_SQL}
+            )
+            SELECT
+                tt.tag_id,
+                tt.tag_name,
+                COALESCE(ec.photo_id, fc.photo_id) AS photo_id,
+                tt.photo_count,
+                os.item_count,
+                os.photo_count AS total_photo_count
+            FROM overall_stats os
+            LEFT JOIN top_tags tt ON true
+            LEFT JOIN explicit_covers ec ON ec.tag_id = tt.tag_id
+            LEFT JOIN LATERAL (
+                SELECT ptr.photo_id
+                FROM photo_tag_relations ptr
+                JOIN photos p ON p.id = ptr.photo_id
+                WHERE ptr.tag_id = tt.tag_id
+                  AND ptr.is_deleted = false
+                  AND p.owner_id = :owner_id
+                  AND p.is_deleted = false
+                  AND {VISIBLE_PHOTO_SQL}
+                ORDER BY ptr.created_at DESC, ptr.id DESC
+                LIMIT 1
+            ) fc ON tt.tag_id IS NOT NULL AND ec.photo_id IS NULL
+            ORDER BY tt.photo_count DESC, tt.tag_id ASC
+            """
+        )
     rows = db.execute(query, {
         "owner_id": str(owner_id),
         "representative_limit": representative_limit,

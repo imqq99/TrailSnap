@@ -278,7 +278,37 @@ impl AIGateway {
 
     pub async fn drain_for_migration(&self) -> Result<(), String> {
         self.migrating.store(true, Ordering::SeqCst);
-        self.drain_for_update().await
+        self.finish_maintenance(true);
+        self.record_maintenance("waiting_ai_requests", None);
+        loop {
+            if self.admission.lock().expect("AI admission poisoned").1 == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _start_guard = self.start_lock.lock().await;
+        if let Some(port) = self.running_port() {
+            if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+                let _ = client
+                    .post(format!("http://127.0.0.1:{port}/ai/models/cancel-downloads"))
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await;
+            }
+        }
+        self.record_maintenance("stopping_ai_process", None);
+        let gateway = self.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            gateway.stop_sidecar_checked(crate::process_shutdown::stop)
+        })
+        .await
+        .map_err(|e| format!("停止 AI 进程失败：{e}"))?;
+        if let Err(error) = result {
+            self.record_maintenance("failed", Some(&error));
+            return Err(format!("停止 AI 进程失败，未开始迁移：{error}。请完全退出后重试"));
+        }
+        self.record_maintenance("stopped", None);
+        Ok(())
     }
 
     pub fn prepare_migration(&self) {
@@ -452,6 +482,40 @@ impl AIGateway {
     }
 }
 
+#[derive(Debug)]
+struct GatewayError {
+    status: StatusCode,
+    message: String,
+}
+
+impl GatewayError {
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
+    fn body_read(error: axum::Error) -> Self {
+        let detail = error.to_string();
+        let status = if detail.to_ascii_lowercase().contains("length limit exceeded") {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        Self {
+            status,
+            message: format!("读取 AI 请求失败：{detail}"),
+        }
+    }
+}
+
+impl From<String> for GatewayError {
+    fn from(message: String) -> Self {
+        Self::unavailable(message)
+    }
+}
+
 async fn proxy(
     State(gateway): State<AIGateway>,
     method: Method,
@@ -461,7 +525,7 @@ async fn proxy(
 ) -> Response {
     match proxy_inner(&gateway, method, uri, headers, body).await {
         Ok(response) => response,
-        Err(error) => json_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        Err(error) => json_error(error.status, &error.message),
     }
 }
 
@@ -471,7 +535,7 @@ async fn proxy_inner(
     uri: Uri,
     headers: HeaderMap,
     body: Body,
-) -> Result<Response, String> {
+) -> Result<Response, GatewayError> {
     // Observing maintenance must not start a sidecar or join the requests being
     // drained. Only this exact read-only endpoint may bypass admission.
     let maintenance = gateway.admission.lock().expect("AI admission poisoned").0;
@@ -481,7 +545,7 @@ async fn proxy_inner(
             let response = reqwest::Client::builder()
                 .no_proxy()
                 .build()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| GatewayError::unavailable(e.to_string()))?
                 .get(format!("http://127.0.0.1:{port}/ai/models"))
                 .timeout(Duration::from_secs(5))
                 .send()
@@ -535,14 +599,14 @@ async fn proxy_inner(
     );
     let bytes = to_bytes(body, 128 * 1024 * 1024)
         .await
-        .map_err(|error| format!("读取 AI 请求失败：{error}"))?;
+        .map_err(GatewayError::body_read)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| GatewayError::unavailable(error.to_string()))?;
     let mut request = client.request(
         reqwest::Method::from_bytes(method.as_str().as_bytes())
-            .map_err(|error| error.to_string())?,
+            .map_err(|error| GatewayError::unavailable(error.to_string()))?,
         url,
     );
     for (name, value) in headers.iter() {
@@ -554,8 +618,8 @@ async fn proxy_inner(
         .body(bytes)
         .send()
         .await
-        .map_err(|error| format!("AI Sidecar 请求失败：{error}"))?;
-    forward_response_tracked(upstream, Some(guard))
+        .map_err(|error| GatewayError::unavailable(format!("AI Sidecar 请求失败：{error}")))?;
+    forward_response_tracked(upstream, Some(guard)).map_err(GatewayError::unavailable)
 }
 
 fn is_hop_by_hop(name: &str, headers: &HeaderMap) -> bool {
@@ -880,6 +944,106 @@ mod tests {
         assert_eq!(observed.status(), StatusCode::OK);
         assert!(gateway.running_port().is_none());
         server.abort();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_drain_cancels_queued_downloads_and_stops_without_waiting() {
+        use axum::routing::post;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!("trailsnap-gateway-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let gateway = AIGateway::new(root.clone(), root.clone(), std::process::id());
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let cancel_seen = cancel_calls.clone();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/ai/models",
+                get(|| async {
+                    axum::Json(json!({"models": [{"status": "downloading"}]}))
+                }),
+            )
+            .route(
+                "/ai/models/cancel-downloads",
+                post(move || {
+                    let cancel_seen = cancel_seen.clone();
+                    async move {
+                        cancel_seen.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"status": "cancelled", "cancelled": ["face-buffalo-l"]}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "ai_gateway::tests::sidecar_sleep_fixture",
+                "--ignored",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let child = command.spawn().unwrap();
+        *gateway.sidecar.lock().unwrap() = Some(SidecarProcess { child, port });
+
+        tokio::time::timeout(Duration::from_secs(3), gateway.drain_for_migration())
+            .await
+            .expect("drain_for_migration must not wait for 2.5GB model downloads")
+            .unwrap();
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+        assert!(gateway.running_port().is_none());
+        server.abort();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_request_body_returns_payload_too_large_instead_of_503() {
+        let root = std::env::temp_dir().join(format!("trailsnap-gateway-limit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let gateway = AIGateway::new(root.clone(), root.clone(), std::process::id());
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "ai_gateway::tests::sidecar_sleep_fixture",
+                "--ignored",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let child = command.spawn().unwrap();
+        *gateway.sidecar.lock().unwrap() = Some(SidecarProcess { child, port: 9 });
+
+        let chunk = axum::body::Bytes::from(vec![b'a'; 1024 * 1024]);
+        let stream = futures_util::stream::iter((0..129).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+        let response = proxy(
+            State(gateway.clone()),
+            Method::POST,
+            "/classification/".parse().unwrap(),
+            HeaderMap::new(),
+            Body::from_stream(stream),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert!(payload["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("length limit exceeded"));
+        gateway.stop_sidecar();
         fs::remove_dir_all(root).unwrap();
     }
 }

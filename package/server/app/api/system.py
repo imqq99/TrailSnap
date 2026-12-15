@@ -3,15 +3,18 @@ import random
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import aiohttp
+from yarl import URL
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError as JWTError
 from sqlalchemy.orm import Session
 from app.core.system_config import system_config
 from app.core.config_manager import config_manager
 from app.api.deps import get_current_user
 from app.dependencies import get_db
 from app.db.models.user import User
+from app.service import map_providers
 from app.service.update_checker import fetch_remote_update_info
 import logging
 import asyncio
@@ -55,11 +58,17 @@ def desktop_runtime_identity(secret: str | None = Header(default=None, alias="X-
                 'nonce': os.getenv('TS_DESKTOP_START_NONCE'), 'error': str(error),
             })
             return BaseResponse.fail(code=500, msg=str(error))
+    resolved_root = root.resolve()
     with SessionLocal() as db:
         available = 0
         for photo in db.query(Photo).limit(8).all():
-            path = Path(photo.file_path)
-            if not path.resolve().is_relative_to(root.resolve()):
+            raw_path = photo.file_path
+            # Avoid calling Path.resolve() (GetFinalPathNameByHandleW) on external
+            # drives / sleeping HDDs or NAS mounts outside the portable library root.
+            if not Path(os.path.abspath(raw_path)).is_relative_to(resolved_root):
+                continue
+            path = Path(raw_path)
+            if not path.resolve().is_relative_to(resolved_root):
                 continue
             if path.is_file():
                 with path.open("rb") as stream:
@@ -334,6 +343,81 @@ async def _proxy_tianditu_resource(
     raise HTTPException(status_code=502, detail="Map service is unavailable") from last_error
 
 
+async def _proxy_provider_resource(
+    host: str,
+    path: str,
+    request: Request,
+    *,
+    map_token: str,
+    db: Session | None,
+):
+    """Strict reverse proxy for MapTiler and OpenStreetMap resources (REQ-286).
+
+    Only the hosts and path shapes allow-listed in ``map_providers`` are
+    forwarded, and only for the provider the user has selected.  MapTiler keys
+    are injected here and stripped from style/TileJSON documents, so they never
+    reach the browser.
+    """
+    provider = map_providers.provider_for_host(host)
+    if provider is None or not map_providers.is_allowed_path(host, path):
+        raise HTTPException(status_code=404, detail="Unsupported map host")
+    if db is None:
+        raise HTTPException(status_code=500, detail="Map configuration is unavailable")
+    user_id = _map_user_id(map_token)
+    config = config_manager.get_user_config(user_id, db)
+    if map_providers.normalize_provider(config.map.provider) != provider:
+        raise HTTPException(status_code=403, detail="Map provider is not enabled")
+    params = [(name, value) for name, value in request.query_params.multi_items()
+              if name.lower() != "key"]
+    map_key = None
+    if provider == "maptiler":
+        keys = map_providers.provider_keys(config.map, provider)
+        if not keys:
+            raise HTTPException(status_code=400, detail="Map API Key is missing")
+        map_key = random.choice(keys)
+        params.append(("key", map_key))
+    proxy_prefix = f"{_public_origin(request)}/api/system/map-proxy/{map_token}"
+    headers = {
+        "Accept": request.headers.get("accept", "*/*"),
+        "User-Agent": map_providers.PROXY_USER_AGENT,
+    }
+    language = request.headers.get("accept-language")
+    if language:
+        headers["Accept-Language"] = language
+    # Starlette has already decoded %23/%3F in {path}; encode the path again so a
+    # search such as "Cafe #1" stays in the path instead of becoming a fragment.
+    upstream = str(URL.build(scheme="https", host=host.lower(), path=f"/{path}"))
+    timeout = aiohttp.ClientTimeout(total=30, connect=8)
+    try:
+        async with (
+            aiohttp.ClientSession(timeout=timeout) as session,
+            session.get(upstream, params=params, headers=headers) as response,
+        ):
+            body = await response.read()
+            content_type = response.headers.get("Content-Type", "application/octet-stream")
+            if provider == "maptiler" and "json" in content_type:
+                body = map_providers.rewrite_maptiler_json(
+                    body.decode(response.charset or "utf-8", errors="replace"),
+                    proxy_prefix=proxy_prefix,
+                    map_key=map_key,
+                ).encode("utf-8")
+                content_type = content_type.split(";", 1)[0] + "; charset=utf-8"
+            cache_control = "private, max-age=86400" if response.status == 200 else "no-store"
+            return Response(
+                content=body,
+                status_code=response.status,
+                media_type=None,
+                headers={
+                    "Content-Type": content_type,
+                    "Cache-Control": cache_control,
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+    except aiohttp.ClientError as error:
+        logger.warning("Map proxy failed for %s/%s: %s", host, path.split("/", 1)[0], error)
+        raise HTTPException(status_code=502, detail="Map service is unavailable") from error
+
+
 @router.get("/map-proxy/{map_token}/{host}/{path:path}", include_in_schema=False)
 async def proxy_server_tianditu_resource(
     map_token: str,
@@ -342,6 +426,8 @@ async def proxy_server_tianditu_resource(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    if map_providers.provider_for_host(host) is not None:
+        return await _proxy_provider_resource(host, path, request, map_token=map_token, db=db)
     return await _proxy_tianditu_resource(
         host, path, request, map_token=map_token, db=db
     )
@@ -359,7 +445,11 @@ def get_system_config(current_user: User = Depends(get_current_user)):
     return system_config.config.model_dump()
 
 @router.put("/config")
-def update_system_config(payload: dict, current_user: User = Depends(get_current_user)):
+def update_system_config(
+    payload: dict,
+    request: Request = None,
+    current_user: User = Depends(get_current_user),
+):
     if not current_user.is_superuser:
         raise HTTPException(status_code=403, detail="Not authorized")
 
@@ -375,6 +465,20 @@ def update_system_config(payload: dict, current_user: User = Depends(get_current
     from app.core.system_config import SystemSettings
     system_config.config = SystemSettings(**current_config)
     system_config.save()
+    saved_config = system_config.config.model_dump()
+    if "watch_external_galleries" in payload and request is not None:
+        state = getattr(request.app, "state", None)
+        scheduler = getattr(state, "job_scheduler", None)
+        watcher = getattr(state, "gallery_watcher", None)
+        if saved_config.get("watch_external_galleries", True):
+            if scheduler is not None and watcher is not None:
+                from app.service.gallery_watch import WATCH_INTERVAL
+                scheduler.register_interval_job("external_gallery_watch", WATCH_INTERVAL, watcher.tick)
+        else:
+            if scheduler is not None:
+                scheduler.remove_job("external_gallery_watch")
+            if watcher is not None:
+                watcher.tick()
     # Consumer semaphores and process/thread pools are created in the worker
     # process. Restart it so a changed concurrency profile takes effect now.
     apply_status = {"status": "applied"}
@@ -383,7 +487,7 @@ def update_system_config(payload: dict, current_user: User = Depends(get_current
         apply_status = TaskManager.get_instance().restart_worker(graceful=True)
     return {
         "status": "success",
-        "config": system_config.config.model_dump(),
+        "config": saved_config,
         "apply": apply_status,
     }
 

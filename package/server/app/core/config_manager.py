@@ -239,8 +239,17 @@ class FilterSettings(BaseModel):
     )
 
 class MapSettings(BaseModel):
-    provider: str = Field(default="tianditu", description="Map provider (tianditu, amap, baidu)")
-    api_keys: List[str] = Field(default=[], description="Map API Key")
+    provider: str = Field(default="tianditu", description="Map provider (tianditu, maptiler, osm)")
+    api_keys: List[str] = Field(default=[], description="Tianditu API Keys")
+    maptiler_api_keys: list[str] = Field(default=[], description="MapTiler API Keys (server-side only)")
+    maptiler_mode: str = Field(
+        default="raster",
+        description="MapTiler display mode: raster (standard tiles) or vector (drawn locally)",
+    )
+    maptiler_map_id: str = Field(
+        default="streets-v4",
+        description="MapTiler map ID used when drawing locally; may be a custom map ID",
+    )
 
 class NavItemRef(BaseModel):
     entity_type: str = Field(..., description="album | person | location | classification")
@@ -250,7 +259,7 @@ class NavSettings(BaseModel):
     items: List[NavItemRef] = Field(default_factory=list, description="Ordered list of custom nav items")
 
 class AppSettings(BaseModel):
-    version: str = "0.21.3"
+    version: str = "0.22.4"
     ai: AISettings = Field(default_factory=AISettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     image: ImageSettings = Field(default_factory=ImageSettings)
@@ -470,4 +479,4 @@ class ConfigManager:
 os.makedirs(DATA_DIR, exist_ok=True)
 # Global instance
 config_manager = ConfigManager()
-VERSION = "0.21.3"
+VERSION = "0.22.4"

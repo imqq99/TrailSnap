@@ -98,14 +98,38 @@ from sqlalchemy import func, desc
 from app.db.models.photo import Photo
 
 def get_tags_with_stats(db: Session, owner_id: UUID, skip: int = 0, limit: int = 100):
-    # Subquery to count photos per tag
-    subquery = db.query(
-        PhotoTagRelation.tag_id,
-        func.count(PhotoTagRelation.photo_id).label('count')
-    ).join(Photo).filter(
-        Photo.owner_id == owner_id,
-        Photo.is_deleted == False
-    ).group_by(PhotoTagRelation.tag_id).subquery()
+    from sqlalchemy import false, select
+    from app.crud.photo_visibility import covering_visible_photo
+    from app.db.sql import is_sqlite_session
+
+    if is_sqlite_session(db):
+        p_tbl = Photo.__table__.c
+        vis_q = select(p_tbl.id).where(p_tbl.owner_id == owner_id, p_tbl.is_deleted == false())
+        if db.info.get("public_gallery_read"):
+            vis_q = vis_q.where(covering_visible_photo(p_tbl))
+        elif db.info.get("public_gallery"):
+            vis_q = vis_q.where(p_tbl.vault_id.is_(None))
+        vis_cte = vis_q.cte("vis_tag_photos").prefix_with("MATERIALIZED", dialect="sqlite")
+
+        subquery = (
+            db.query(
+                PhotoTagRelation.tag_id,
+                func.count(PhotoTagRelation.photo_id).label('count'),
+            )
+            .join(vis_cte, vis_cte.c.id == PhotoTagRelation.photo_id)
+            .filter(PhotoTagRelation.is_deleted == false())
+            .group_by(PhotoTagRelation.tag_id)
+            .subquery()
+        )
+    else:
+        subquery = db.query(
+            PhotoTagRelation.tag_id,
+            func.count(PhotoTagRelation.photo_id).label('count')
+        ).join(Photo).filter(
+            Photo.owner_id == owner_id,
+            Photo.is_deleted == False,
+            PhotoTagRelation.is_deleted.is_(False),
+        ).group_by(PhotoTagRelation.tag_id).subquery()
 
     # Query tags joined with count and cover photo
     tags_with_data = db.query(PhotoTag, subquery.c.count, Photo)\
@@ -125,7 +149,8 @@ def get_tags_with_stats(db: Session, owner_id: UUID, skip: int = 0, limit: int =
                 .filter(
                     Photo.owner_id == owner_id,
                     Photo.is_deleted == False,
-                    PhotoTagRelation.tag_id == tag.id
+                    PhotoTagRelation.tag_id == tag.id,
+                    PhotoTagRelation.is_deleted.is_(False),
                 ).first()
             
             if cover_photo:
@@ -162,12 +187,53 @@ def get_photos_by_tag_name(db: Session, owner_id: UUID, tag_name: str, skip: int
     if not tag:
         return []
 
+    from sqlalchemy import false, select
+    from app.crud.photo_visibility import covering_visible_photo
+    from app.db.sql import is_sqlite_session
+
+    if isinstance(db, Session) and is_sqlite_session(db):
+        # Two-phase covering-index pagination on SQLite: drive from partial index
+        # ix_photo_tag_relations_tag_alive (tag_id, photo_id, is_deleted WHERE is_deleted = false)
+        # into covering index ix_photos_owner_visible_id, then fetch Photo rows only for the final page slice.
+        p_table = Photo.__table__
+        ptr_table = PhotoTagRelation.__table__
+        p_tbl = p_table.c
+        ptr_tbl = ptr_table.c
+        id_stmt = (
+            select(p_tbl.id)
+            .select_from(ptr_table.join(p_table, ptr_tbl.photo_id == p_tbl.id))
+            .where(
+                ptr_tbl.tag_id == tag.id,
+                ptr_tbl.is_deleted == false(),
+                p_tbl.owner_id == owner_id,
+                p_tbl.is_deleted == false(),
+            )
+        )
+        if db.info.get("public_gallery_read"):
+            id_stmt = id_stmt.where(covering_visible_photo(p_tbl))
+        elif db.info.get("public_gallery"):
+            id_stmt = id_stmt.where(p_tbl.vault_id.is_(None))
+        page_ids = [
+            row[0]
+            for row in db.execute(
+                id_stmt.order_by(desc(p_tbl.photo_time)).offset(skip).limit(limit)
+            ).all()
+        ]
+        if not page_ids:
+            return []
+        photo_map = {
+            photo.id: photo
+            for photo in db.query(Photo).filter(Photo.id.in_(page_ids)).all()
+        }
+        return [photo_map[pid] for pid in page_ids if pid in photo_map]
+
     photos = db.query(Photo)\
         .join(PhotoTagRelation, Photo.id == PhotoTagRelation.photo_id)\
         .filter(
             Photo.owner_id == owner_id,
             Photo.is_deleted == False,
-            PhotoTagRelation.tag_id == tag.id
+            PhotoTagRelation.tag_id == tag.id,
+            PhotoTagRelation.is_deleted.is_(False),
         ).order_by(desc(Photo.photo_time))\
         .offset(skip).limit(limit).all()
 

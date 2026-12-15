@@ -4,6 +4,106 @@ description: "TrailSnap changelog: new features, refinements and fixes listed by
 
 # Changelog
 
+## 2026-12-14 (0.22.4)
+
+### Improvements
+
+- Faster desktop cold startup: launch the local backend in parallel before creating the window with live startup status updates, defer built-in AI recovery, background workers, and legacy-library probing until after initial readiness, skip redundant railway seed syncs, and inline user profile data in the desktop session handshake.
+- Instant People views and lighter 100k-scale task polling: add matching SQLite and PostgreSQL covering/partial indexes to eliminate wide face-table lookups across People lists, person details, and group-photo counts, with sidebar intent prefetching and zero-skeleton cached hydration; add short-TTL caching with instant invalidation and active-task deduplication for grouped background task status polling.
+- Restored Classic Neutral light theme and unified page layout rhythm: return the default Classic light theme to crisp neutral grays and whites (restricting warm ambient glows to Warm and Dark themes) across login, loading skeletons, and light map backgrounds; redesign desktop Settings with a full-width header, sticky capsule directory, single scroll container, and two-column profile form; unify max container widths, horizontal padding, and header heights across all main pages; refresh the mobile "More" sheet with clean grouped cards, slim borderless icon grids, single-row quick-access pills, and swipe-down dismissal.
+- Higher AI recognition concurrency and resilient mirror sync: allow different AI model families to run concurrently by default for better background throughput, and decouple Docker image publishing with bounded retry/resume for ACR mirror synchronization.
+
+### Bug Fixes
+
+- Remove runtime PowerShell and WMI dependencies from the Windows installer and uninstaller via native launcher helpers, fix an interactive deadlock where install-directory probing failures aborted before the directory selection page, and add an upgrade confirmation prompt when selecting an existing portable directory.
+- Fix infinite rescan loops on Windows external galleries caused by file last-access timestamp notifications during background reads, move thumbnail dominant-color extraction outside database write locks, and automatically back off and retry on SQLite lock contention instead of failing scan tasks.
+- Fix oversized fallback media (such as videos without thumbnails) triggering false 503 unavailability errors in the Desktop AI Gateway and stalling background AI task queues; batches are now automatically sliced by payload size with oversized items isolated.
+
+## 2026-12-12 (0.22.3)
+
+### Improvements
+
+- Deeper dual-database query acceleration: add matching SQLite and PostgreSQL indexes and query optimizations to speed up semantic search, short-prefix search suggestions, emotion calendar, scenic check-in lists, relation exploration, ticket wallet pagination and railway history stats, memories, life chapters, person timelines, and location album covers.
+- Coordinated real-time caching and instant tab switching: switching among Home, Photos, Albums, People, and Ticket Wallet now reuses unchanged data instantaneously with zero redundant requests while refreshing affected views immediately after imports, edits, or background AI updates; preserve kept-alive page state when returning from full-screen views and eliminate duplicate settings requests.
+- Scan-storm smoothing and multi-stage smart prefetching on the photo wall: coalesce background refreshes during heavy imports and defer updates while scrolling to prevent visual jitter; add month-level incremental diffing, progressive chunk loading for single months exceeding 1,000 photos, navigation intent prefetching, idle filter/adjacent-month warmups, and neighbor image pre-decoding in the lightbox.
+- Unified editorial header on the People page: redesign the top bar with a clean journal header and a liquid-glass segmented "Individuals / Group Photos" capsule switcher across light/dark themes and narrow mobile screens.
+
+### Bug Fixes
+
+- Filter out invalid future EXIF capture years so malformed metadata no longer creates future year groups at the top of the photo timeline.
+- Enforce authentication and photo ownership checks on OCR text detail endpoints to strengthen multi-user data isolation.
+
+## 2026-12-12 (0.22.2)
+
+### Improvements
+
+- Major SQLite query speedup for large photo libraries: eliminate severe stalls and timeouts on filter options, smart album overviews, and large-batch railway ticket statistics; add covering indexes and query optimizations for city albums, sidebar navigation, tags, On This Day, dashboard summaries, location stats, smart categories, tag pagination, emotion calendar, footprint summaries, and Swipe Filter random sampling / EXIF loading.
+- Lightweight read-only caching with automatic idle eviction: add a short-TTL server-side read cache with targeted invalidation on writes and automatic memory release after 30 minutes of inactivity; on the frontend, collapse Life Odyssey timeline pagination into a single request, fetch ticket wallet pages concurrently, and cache navigation, railway station, and city map data to reduce redundant requests.
+- Streamlined mobile Life Odyssey layout and smarter city label placement: collapse the mobile top dashboard into a compact two-row capsule keeping mode and street map shortcuts; simplify the bottom controls into a slim progress bar and single-row bar with lens, follow, scope, and display toggles tucked into a settings popover; flip and offset highlighted map city labels automatically to prevent overlap.
+- Full-stack dependency security hardening: resolve 92 Dependabot security alerts across the server, AI service, desktop app (including Tauri and updater), web frontend, and official site, and migrate backend JWT handling smoothly to PyJWT.
+
+### Bug Fixes
+
+- Fix the photo lightbox being trapped inside parent stacking contexts or clipped when opened from pages such as the home screen.
+- Fix unexpected chapter year-link error toasts on the photo wall triggered by undated photos or timeline placeholders.
+- Fix the Ticket Wallet sticky header rendering with a white background in dark mode.
+
+## 2026-12-11 (0.22.1)
+
+### New
+
+- Unified Life Odyssey & Segmented Journey trajectory view: replay your travel routes chronologically on offline world and China vector maps with lit regions and live distance counters; switch seamlessly between macro life-long arcs and micro segmented trips (detailed GPS polylines, stop numbers, ticket-wallet linking and street map tiles), with time-range/chapter filters, global/domestic scope toggle, three visual lenses, distraction-free full-screen mode and PNG poster export.
+- Global (country-level) footprint map layer: light up visited countries offline with region coloring and drill straight from China down to provinces.
+- Real-time "Auto-watch folder changes" toggle in Settings → Photo Folders: enable or disable automatic external-gallery monitoring at any time without restarting.
+
+### Improvements
+
+- Major SQLite performance overhaul for 100k+ photo libraries: compact binary vector storage with an in-process memory cache (with idle eviction), full-text index for OCR search, non-blocking search suggestions and semantic/visual search, EXIF cold-table split, and covering indexes across photo lists, people counts, group albums, folder trees, filters, dashboard and storage analytics.
+- Streamlined top view toolbar on the Location page, plus accurate same-day chronological ordering and home-base round-trip segmentation.
+- People list now preserves scroll position when returning from a person's detail view and applies rename, cover, hide, delete and merge actions optimistically with silent background sync instead of full-page skeleton reloads.
+
+### Bug Fixes
+
+- Fix cover flicker when opening a person's detail page and reduce initial loading wait.
+- Fix multi-turn photo search failures in the AI Assistant when using the built-in MiniCPM model.
+- Fix overly wide mobile timeline touch targets causing accidental year jumps and restore the slider flush against the right edge.
+- Fix non-deterministic city cover selection in Annual Reports by sorting photos chronologically.
+- Fix skeleton screen stalls on the official website's home page text-to-image search demo during scroll and focus.
+
+## 2026-12-08 (0.22.0)
+
+### New
+
+- Privacy Vault and hidden people: protect sensitive photos or entire people behind a separate passcode, hiding them from regular galleries, search, albums, memories and stats, with private albums and one-click restore.
+- Global `⌘K` / `Ctrl+K` Command Spotlight: search people, places, recognized text, albums, tags and dates from anywhere, jump straight into semantic or visual search and the AI Assistant, and switch among three light/dark themes.
+- Redesigned Ticket Wallet with journey overview: distance, duration and city counters, three views (perforated stubs, monthly stack pockets, and chronicle station timeline), connection badges, and a 3D flip commemorative pass with PNG export.
+- Full-screen orbital HUD on the Footprints page: switch among 2D, 3D and globe views with province/city/district drill-down, flight arcs and year-by-year time-capsule playback.
+- Photo browsing refinements: segmented "Year · Month · Day" glass time lens on desktop, plus ambient glow and selectable/copyable OCR text overlays inside the photo lightbox.
+- MapTiler and OpenStreetMap support: choose MapTiler (raster tiles or local MapLibre vector rendering with localized CJK/English labels and server-side key proxy) or key-free OpenStreetMap alongside Tianditu.
+- Automatic external gallery sync: incremental startup scans and live file-change watching; photo indexes stay intact while NAS or external drives are offline and catch up automatically on reconnect.
+- Fine-grained read/write scopes for external tool tokens: 13 graded permissions across read-only, album proposals, uploads/writes, soft delete and toolbox execution while keeping the Privacy Vault, system settings and permanent deletion isolated; new MCP album creation tools and four offline interactive photo-book demos for the CLI skill.
+- CUDA and Vulkan `llama.cpp` container images for the AI service with inference backend status reporting.
+
+### Improvements
+
+- Much faster long-range timeline jumps and scrollbar dragging on large photo walls via incremental monthly indexes, off-screen request cancellation and LRU memory pruning.
+- Toolbox and batch selection upgrades: plan lists, resume-last-preview, gallery filter scopes, reusable cleanup previews, country/province/city, person and category archive presets and rename variables, direct photo attachment when creating an album, and multi-select batch actions in visual search results.
+- Faster mobile backup with cross-page prefetching and batched Live Photo pairing queries.
+- Faster CLIP / Chinese-CLIP cold startup by replacing heavyweight runtime preprocessing dependencies with local preprocessors.
+- Unified background initialization for built-in 5A scenic spots and railway data across server and desktop, automatically backfilling scenic check-ins for existing geotagged photos.
+- Safer desktop data-directory migration: block SMB/NFS network shares upfront with guidance to mount external galleries, cancel queued default model downloads before draining, and show live progress with a cancel-and-rollback option.
+- Auto-loading memory lists with scroll-position restore, original-image viewing by default, full-screen mobile token dialogs, collapsible desktop sidebar, and a Bento mobile bottom control center.
+- "Night Voyage" dark redesign for the official site home, download and CLI pages, adding an Android App download tab, QR code and new workflow guides.
+
+### Bug Fixes
+
+- Fix the "Add to Album" dialog appearing behind the photo lightbox and Esc closing both layers.
+- Fix selecting advanced filter dropdown options unexpectedly closing the filter panel.
+- Fix model-wait handling and image decoding failures during batched CLIP classification.
+- Fix split splash icons and orientation glitches when launching the Android app in landscape on Huawei tablets.
+- Fix empty built-in 5A scenic spot lists on desktop installations and missing scenic associations on historical GPS photos.
+- Fix stalls when migrating desktop data directories to network shares and missing error messages on unexpected subprocess exit.
+
 ## 2026-11-25 (0.21.3)
 
 ### New

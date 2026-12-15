@@ -132,12 +132,6 @@ async def lifespan(app: FastAPI):
     # onto the loop thread via call_soon_threadsafe (asyncio.Queue is not
     # thread-safe).
     mgr.attach_loop(asyncio.get_running_loop())
-    await asyncio.to_thread(mgr.recover_bundled_ai_tasks)
-    # The worker is a second full Python process. Start it only when a task
-    # survived a previous shutdown; normal task creation starts it lazily.
-    mgr.start_worker_for_pending_tasks()
-    # Watchdog restarts the worker if it dies with unfinished work left.
-    mgr.start_watchdog()
 
     # 通用通知通道：task.* 事件会桥接到此，前端一条 SSE 收两类事件。
     from app.service.notification_manager import NotificationManager
@@ -187,21 +181,50 @@ async def lifespan(app: FastAPI):
     # 之后每 6 小时再触发一次。
     from datetime import datetime, timedelta
     gallery_watcher = None
-    if os.getenv("TS_DESKTOP_VERIFY") != "1" and system_config.config.watch_external_galleries:
+    if os.getenv("TS_DESKTOP_VERIFY") != "1":
         from app.service.gallery_watch import ExternalGalleryWatcher, WATCH_INTERVAL
         gallery_watcher = ExternalGalleryWatcher()
-        job_scheduler.register_interval_job("external_gallery_watch", WATCH_INTERVAL, gallery_watcher.tick)
+        if system_config.config.watch_external_galleries:
+            job_scheduler.register_interval_job("external_gallery_watch", WATCH_INTERVAL, gallery_watcher.tick)
     job_scheduler.register_interval_job("update_check", 6 * 3600, update_check_job, next_run_time=datetime.now())
-    # Refresh legacy colors once in the background; each batch commits before
-    # the next one, and completed upgrades create no scheduler job on restart.
-    if has_pending_color_reanalysis():
-        job_scheduler.register_once_job(
-            "color_reanalysis", datetime.now() + timedelta(seconds=10), reanalyze_pending_colors,
-        )
     from railway.history_sync import register_history_sync
     register_history_sync(job_scheduler)
     job_scheduler.start()
     app.state.job_scheduler = job_scheduler
+    app.state.gallery_watcher = gallery_watcher
+
+    post_ready_stop = threading.Event()
+
+    def _run_deferred_post_ready_startup():
+        # Let /health-check, desktop runtime verification, auth handshake, and
+        # initial HomePage requests complete before spawning a 2nd Python worker
+        # process or scanning legacy color/task tables on cold disk.
+        settle_delay = 1.2 if os.getenv("TS_DESKTOP") == "1" else 0.05
+        if post_ready_stop.wait(settle_delay):
+            return
+        try:
+            mgr.recover_bundled_ai_tasks()
+            if post_ready_stop.is_set():
+                return
+            mgr.start_worker_for_pending_tasks()
+            mgr.start_watchdog()
+        except Exception:
+            logging.getLogger("api").exception("Deferred worker startup failed")
+        if post_ready_stop.is_set():
+            return
+        try:
+            if has_pending_color_reanalysis():
+                job_scheduler.register_once_job(
+                    "color_reanalysis", datetime.now() + timedelta(seconds=10), reanalyze_pending_colors,
+                )
+        except Exception:
+            logging.getLogger("api").exception("Deferred color reanalysis check failed")
+
+    threading.Thread(
+        target=_run_deferred_post_ready_startup,
+        name="PostReadyStartup",
+        daemon=True,
+    ).start()
 
     # mDNS registration must never delay API readiness. zeroconf's
     # register_service blocks up to ~10s (EventLoopBlocked) when its internal
@@ -230,12 +253,13 @@ async def lifespan(app: FastAPI):
     mcp_holder = _McpSessionHolder()
     app.extra["mcp_session_holder"] = mcp_holder
     _app_state.update(app.extra)
-    from railway.initialization import start_background_initialization
+    from app.service.reference_data import start_background_initialization
     start_background_initialization()
     schedule_startup_scan(job_scheduler)
     try:
         yield
     finally:
+        post_ready_stop.set()
         job_scheduler.stop()
         if gallery_watcher is not None:
             await asyncio.to_thread(gallery_watcher.close)
@@ -295,93 +319,13 @@ async def log_requests(request: Request, call_next):
         logging.getLogger("app.middleware").error(f"Request failed: {str(e)}", exc_info=e, extra=extra)
         raise e
 
-# 自定义 GZip 中间件
-class CustomGZipMiddleware(GZipMiddleware):
-    def __init__(
-        self, app, minimum_size: int = 500, compresslevel: int = 9,
-        exclude_paths=None, exclude_exact=None,
-    ) -> None:
-        super().__init__(app, minimum_size, compresslevel)
-        self.exclude_paths = exclude_paths or []
-        self.exclude_exact = set(exclude_exact or [])
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            headers = Headers(scope=scope)
-            request = Request(scope, receive)
-            path = request.url.path
-            if (
-                "gzip" in headers.get("Accept-Encoding", "")
-                and path not in self.exclude_exact
-                and not any(path.endswith(suffix) for suffix in self.exclude_paths)
-            ):
-                responder = GZipResponder(
-                    self.app, self.minimum_size, compresslevel=self.compresslevel
-                )
-                await responder(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
-
-import json
 from starlette.responses import Response, StreamingResponse
-
-class FieldsFilterMiddleware:
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        request = Request(scope, receive)
-        fields_query = request.query_params.get("fields")
-        
-        if not fields_query or request.method != "GET":
-            await self.app(scope, receive, send)
-            return
-            
-        fields = set(f.strip() for f in fields_query.split(",") if f.strip())
-        if not fields:
-            await self.app(scope, receive, send)
-            return
-
-        # Intercept send to modify the response body
-        async def custom_send(message: dict) -> None:
-            if message["type"] == "http.response.start":
-                # Remove content-length as we will modify the body
-                headers = []
-                for name, value in message.get("headers", []):
-                    if name.lower() != b"content-length":
-                        headers.append((name, value))
-                message["headers"] = headers
-                await send(message)
-            elif message["type"] == "http.response.body":
-                body = message.get("body", b"")
-                if body:
-                    try:
-                        data = json.loads(body.decode("utf-8"))
-                        if isinstance(data, dict) and "data" in data:
-                            target = data["data"]
-                            if isinstance(target, list):
-                                for item in target:
-                                    if isinstance(item, dict):
-                                        keys_to_remove = set(item.keys()) - fields
-                                        for k in keys_to_remove:
-                                            item.pop(k, None)
-                            elif isinstance(target, dict):
-                                keys_to_remove = set(target.keys()) - fields
-                                for k in keys_to_remove:
-                                    target.pop(k, None)
-                        body = json.dumps(data).encode("utf-8")
-                    except Exception:
-                        pass
-                message["body"] = body
-                await send(message)
-            else:
-                await send(message)
-
-        await self.app(scope, receive, custom_send)
+from app.middleware.http_cache import (
+    ConditionalETagMiddleware,
+    CustomGZipMiddleware,
+    FieldsFilterMiddleware,
+    _etag_weak_matches,
+)
 
 # 演示模式中间件（最内层）：DEMO_MODE=true 时拦截写操作 + 脱敏敏感配置。
 # 放在最内层的原因：CORS 在最外层，保证 403 响应也带 CORS 头；
@@ -390,13 +334,14 @@ from app.middleware.demo_mode import DemoModeMiddleware
 app.add_middleware(DemoModeMiddleware)
 
 app.add_middleware(FieldsFilterMiddleware)
+app.add_middleware(ConditionalETagMiddleware)
 
 # 添加 GZip 中间件
 exclude_paths = ['/ai_communication/AiCommunicationThemesRecord/chat']
 app.add_middleware(
     CustomGZipMiddleware,
     minimum_size=1000,
-    compresslevel=9,
+    compresslevel=3,
     exclude_paths=exclude_paths,
     exclude_exact={'/tasks/events', '/notifications/events', '/mcp', '/mcp/'},
 )
@@ -413,6 +358,7 @@ app.add_middleware(
     allow_credentials=True,  # 允许携带Cookie
     allow_methods=["*"],     # 允许所有HTTP方法
     allow_headers=["*"],     # 允许所有请求头
+    expose_headers=["ETag", "X-Domain-Revisions"],
 )
 
 # 示例接口

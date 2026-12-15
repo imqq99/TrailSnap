@@ -10,7 +10,7 @@ hiddenimports = (
     collect_submodules("rapidocr")
     + collect_submodules("uvicorn")
     + collect_submodules("insightface", on_error="ignore")
-    + collect_submodules("transformers", on_error="ignore")
+    + collect_submodules("tokenizers")
     + [
         "modelscope",
         "modelscope.hub",
@@ -36,7 +36,7 @@ datas = [
 for package in (
     "fastapi", "pydantic", "rapidocr", "onnxruntime", "insightface",
     "onnxruntime-gpu", "onnxruntime-openvino", "openvino",
-    "modelscope", "transformers", "tokenizers", "huggingface-hub",
+    "modelscope", "tokenizers", "huggingface-hub",
 ):
     try:
         datas += copy_metadata(package)
@@ -45,8 +45,7 @@ for package in (
 # The desktop runtime uses ONNX Runtime only. Keep RapidOCR's ONNX models and
 # dictionaries, but omit the duplicate PyTorch weights.
 datas += collect_data_files("rapidocr", excludes=["models/*.pth", "models/**/*.pth"])
-for package in ("insightface", "transformers"):
-    datas += collect_data_files(package)
+datas += collect_data_files("insightface")
 
 binaries = []
 backend = os.environ.get("TS_AI_BUILD_BACKEND", "cpu")
@@ -63,7 +62,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     excludes=[
-        "tkinter", "pytest", "torch", "pandas",
+        "tkinter", "pytest", "torch", "pandas", "transformers",
     ],
     noarchive=False,
 )
@@ -77,7 +76,7 @@ exe = EXE(
     icon=str(root.parent / "desktop" / "src-tauri" / "icons" / "icon.ico") if sys.platform == "win32" else None,
     debug=False,
     strip=False,
-    upx=True,
+    upx=False,
     # The Sidecar is controlled by the desktop gateway and writes to files.
     # Building it as a windowed executable prevents any console flash even if
     # Windows process flags are lost during an upgrade or manual launch.
@@ -88,6 +87,6 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     name="trailsnap-ai",
 )
