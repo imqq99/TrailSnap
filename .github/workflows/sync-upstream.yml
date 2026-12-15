@@ -36,9 +36,13 @@ jobs:
             rm -rf .github/workflows
             git checkout "$BASE" -- .github/workflows
             git add -A
-            git commit -m "chore: sync upstream"
-            git push origin master
-            echo "同步完成"
+            if git diff --cached --quiet; then
+              echo "已是最新，无需同步"
+            else
+              git commit -m "chore: sync upstream"
+              git push origin master
+              echo "同步完成"
+            fi
           else
             git merge --abort
             echo "存在冲突，已跳过"
